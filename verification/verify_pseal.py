@@ -130,7 +130,16 @@ def main() -> int:
         rc, out, err = _run(cmd, repo, timeout=60.0)
         d_gpu = _extract_hex(out, "parity_digest")
         digests["gpu_sm86"] = d_gpu
-        ok_gpu = (rc == 0) and out.rstrip().endswith("PASS") and ("hot_disk_write_bytes_delta=0" in out) and ("n5_memcmp_zero=1" in out) and (d_gpu != "")
+        ok_gpu = (
+            (rc == 0)
+            and out.rstrip().endswith("PASS")
+            and ("hot_disk_write_bytes_delta=0" in out)
+            and ("n5_memcmp_zero=1" in out)
+            and ("ap7b_coupled=1" in out)
+            and ("rs_healed=16384" in out)
+            and ("qmc_recert_evals=131072" in out)
+            and (d_gpu != "")
+        )
         rec("gpu_sm86_100m_swarm", ok_gpu, {"rc": rc, "digest": d_gpu, "stdout": out.strip()[:400], "stderr": err.strip()[:200]})
     else:
         rec("gpu_sm86_100m_swarm", False, {"error": "missing_gpu_binary"})
@@ -166,9 +175,26 @@ def main() -> int:
         rc, out, err = _run([str(p)], repo, clear_preload=("asan" in label)) if p.is_file() else (1, "", "missing")
         rec(label, rc == 0 and "status=PASS" in out, {"stdout": out.strip(), "stderr": err.strip()[:200]})
 
-    # 7. ELF .bss <= 16 KiB & 0 CPU FMA
+    # 7. ELF .bss <= 16 KiB & 0 CPU FMA & <= 4096 B CPU stack
     elf_ok, elf_info = check_elf_bss_and_zero_fma(repo / "bin" / "pseal")
     rec("elf_bss_and_zero_fma", elf_ok, elf_info)
+
+    gcc_bin = shutil.which("gcc")
+    if gcc_bin:
+        with tempfile.NamedTemporaryFile(prefix="pseal_stk_", delete=False) as tf:
+            stk_out = Path(tf.name)
+        try:
+            rc_s, _, err_s = _run(
+                [gcc_bin, "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
+                 "-DPSEAL_NATIVE_MAIN", "-Wstack-usage=4096", "-Iinclude", "src/pseal_core.c", "-o", str(stk_out)],
+                repo,
+            )
+            rec("cpu_stack_le_4096", rc_s == 0, {"rc": rc_s, "stderr": err_s.strip()[:200]})
+        finally:
+            if stk_out.exists():
+                os.unlink(stk_out)
+    else:
+        rec("cpu_stack_le_4096", False, {"error": "gcc_missing"})
 
     # 8. Pure-kernel Lean 4.37.1 proof check
     lean_bin = shutil.which("lean")
@@ -187,7 +213,7 @@ def main() -> int:
             for ax in (a.strip() for a in m.group(1).split(",") if a.strip()):
                 if ax not in allowed:
                     bad_ax.append(ax)
-        rec("lean_4371_pure_kernel", rc == 0 and ax_cnt >= 12 and len(bad_ax) == 0,
+        rec("lean_4371_pure_kernel", rc == 0 and ax_cnt >= 14 and len(bad_ax) == 0,
             {"rc": rc, "axiom_checks": ax_cnt, "bad_axioms": bad_ax, "stderr": err[:200]})
     else:
         rec("lean_4371_pure_kernel", False, {"error": "lean_missing"})

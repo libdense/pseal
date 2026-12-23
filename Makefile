@@ -12,7 +12,7 @@ CFLAGS_O3     := $(CFLAGS_COMMON) -O3
 CFLAGS_O0     := $(CFLAGS_COMMON) -O0
 CFLAGS_ASAN   := $(CFLAGS_COMMON) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 
-WASM_FLAGS := --target=wasm32 -O3 -msimd128 -mbulk-memory -fno-builtin -nostdlib \
+WASM_FLAGS := --target=wasm32 -Os -msimd128 -mbulk-memory -fno-builtin -nostdlib \
               -ffp-contract=off -Wall -Wextra -Werror -Iinclude \
               -Wl,--no-entry -Wl,--export-dynamic -Wl,--gc-sections -Wl,--strip-all
 

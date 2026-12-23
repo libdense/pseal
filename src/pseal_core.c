@@ -6,7 +6,8 @@
  * Compiles cleanly in two modes from a single source of truth:
  *   1. Freestanding WASM32 (0 imports, -nostdlib, no libc): default build
  *   2. Native ISO C11 CLI (-DPSEAL_NATIVE_MAIN): zero malloc/calloc/realloc/free, zero fopen,
- *      zero LUTs >= 16 elems, strictly constant-time (--strict-ct), <= 16 KiB I/O buffer.
+ *      zero LUTs >= 16 elems, strictly constant-time (--strict-ct), <= 4096 B stack everywhere,
+ *      <= 16 KiB static ELF .bss, bidirectional HWM1 + 32 B PsealBusFrame32 on every command.
  */
 
 #include "pseal_abi.h"
@@ -20,6 +21,9 @@
 #include <time.h>
 #include <unistd.h>
 #endif
+
+/* Single static L1d-resident cavity (15,360 B <= 16,384 B ELF .bss roofline; 0 B stack!) */
+static PsealCavity16K g_pseal_cav;
 
 /* ============================================================================
  * Freestanding Memory Helpers (0 libc imports for WASM32)
@@ -39,7 +43,7 @@ static void pseal_copy_bytes(uint8_t *dst, const uint8_t *src, size_t n) {
 }
 
 /* ============================================================================
- * L1d-Resident 16 KiB Cavity Operations (IMP-9, N3a, N5, Pass-H, HWM1, MDL)
+ * L1d-Resident Cavity Operations (IMP-9, 1-Byte HWM1 State, N5, Pass-H, Bus32)
  * ============================================================================ */
 
 #ifdef __wasm__
@@ -55,18 +59,29 @@ PSEAL_CORE_API void pseal_cavity_init(PsealCavity16K *cav, uint64_t k0, uint64_t
     cav->key[2] = k2;
     cav->key[3] = k3;
     cav->root_seal = pseal_seal256_zero();
-    cav->base_seal = pseal_seal256_zero();
 }
 
 PSEAL_CORE_API void pseal_cavity_seal_block(PsealCavity16K *cav, uint64_t block_idx,
-                             const uint8_t *blk, uint32_t blk_len) {
+                                            const uint8_t *blk, uint32_t blk_len) {
     PsealSeal256 tag = pseal_imp9_tag_block64(blk, blk_len, block_idx,
                                               cav->key[0], cav->key[1], cav->key[2], cav->key[3]);
     cav->root_seal = pseal_seal256_xor(cav->root_seal, tag);
     cav->block_count += 1ULL;
     cav->total_bytes += (uint64_t)blk_len;
     uint32_t sid = (uint32_t)(block_idx & (PSEAL_MAX_SHARDS - 1u));
-    pseal_n3a_set_trit(cav, sid, PSEAL_TRIT_CLEAN_VACUUM);
+    pseal_n3a_set_state(cav, sid, pseal_shard_pack(PSEAL_TRIT_CLEAN_VACUUM, 0u, 0u));
+}
+
+/* Actively verify populated Pass-H particle slot fail-closed */
+PSEAL_CORE_API uint32_t pseal_cavity_verify_particle(PsealCavity16K *cav, uint32_t shard_id) {
+    uint32_t pslot = shard_id & (PSEAL_PARTICLE_CAP - 1u);
+    const PsealParticle16 *p = &cav->particles[pslot];
+    if (p->meta_and_tag == 0u && p->shard_id == 0u && p->payload_lo == 0u && p->payload_hi == 0u) {
+        return 1u;
+    }
+    uint32_t ok = pseal_passh_verify(p, cav->key[0], cav->key[1]);
+    cav->quarantine_count += (1u ^ ok);
+    return ok;
 }
 
 /*
@@ -74,8 +89,8 @@ PSEAL_CORE_API void pseal_cavity_seal_block(PsealCavity16K *cav, uint64_t block_
  * Fails closed (returns 0 without mutating root_seal) if undo_stack is full.
  */
 PSEAL_CORE_API uint32_t pseal_cavity_update_block(PsealCavity16K *cav, uint64_t block_idx,
-                                   const uint8_t *old_blk, uint32_t old_len,
-                                   const uint8_t *new_blk, uint32_t new_len) {
+                                                  const uint8_t *old_blk, uint32_t old_len,
+                                                  const uint8_t *new_blk, uint32_t new_len) {
     if (cav->undo_count >= PSEAL_UNDO_CAP) {
         cav->undo_overflow = 1u;
         return 0u;
@@ -86,14 +101,16 @@ PSEAL_CORE_API uint32_t pseal_cavity_update_block(PsealCavity16K *cav, uint64_t 
                                                   cav->key[0], cav->key[1], cav->key[2], cav->key[3]);
     PsealSeal256 delta = pseal_seal256_xor(tag_old, tag_new);
     uint32_t sid = (uint32_t)(block_idx & (PSEAL_MAX_SHARDS - 1u));
-    uint32_t prev_trit = pseal_n3a_get_trit(cav, sid);
+    uint8_t prev_st = pseal_n3a_get_state(cav, sid);
+    pseal_n3a_update_state(cav, sid, PSEAL_TRIT_DIRTY_RESEAL, 0u, 1u);
+    uint8_t new_st = pseal_n3a_get_state(cav, sid);
 
     PsealUndoEntry64 *u = &cav->undo_stack[cav->undo_count];
     u->block_idx = block_idx;
     u->xor_delta = delta;
     u->shard_id = sid;
-    u->prev_trit = prev_trit;
-    u->new_trit = PSEAL_TRIT_DIRTY_RESEAL;
+    u->prev_state = (uint32_t)prev_st;
+    u->new_state = (uint32_t)new_st;
     u->prev_block_len = old_len;
     u->new_block_len = new_len;
     uint8_t um[40];
@@ -109,7 +126,6 @@ PSEAL_CORE_API uint32_t pseal_cavity_update_block(PsealCavity16K *cav, uint64_t 
     cav->undo_count += 1u;
     cav->resealed_count += 1u;
     cav->epoch += 1ULL;
-    pseal_n3a_set_trit(cav, sid, PSEAL_TRIT_DIRTY_RESEAL);
 
     uint32_t pslot = sid & (PSEAL_PARTICLE_CAP - 1u);
     uint32_t plo = (uint32_t)(delta.lane[0] & 0xFFFFFFFFu);
@@ -120,14 +136,14 @@ PSEAL_CORE_API uint32_t pseal_cavity_update_block(PsealCavity16K *cav, uint64_t 
 }
 
 /*
- * N5 involutory rewind: restores root_seal, total_bytes, and N3a trits bit-for-bit (memcmp == 0).
+ * N5 involutory rewind: verifies undo MAC and active Pass-H particle fail-closed,
+ * then restores root_seal, total_bytes, and full 1-byte HWM1 shard state bit-for-bit.
  */
 PSEAL_CORE_API uint32_t pseal_cavity_rewind(PsealCavity16K *cav, uint32_t steps) {
     uint32_t undone = 0u;
     for (uint32_t s = 0u; s < steps; ++s) {
         if (cav->undo_count == 0u) break;
-        cav->undo_count -= 1u;
-        const PsealUndoEntry64 *u = &cav->undo_stack[cav->undo_count];
+        const PsealUndoEntry64 *u = &cav->undo_stack[cav->undo_count - 1u];
         uint8_t um[40];
         pseal_store_le64(um + 0u,  u->block_idx);
         pseal_store_le64(um + 8u,  u->xor_delta.lane[0]);
@@ -139,37 +155,47 @@ PSEAL_CORE_API uint32_t pseal_cavity_rewind(PsealCavity16K *cav, uint32_t steps)
             cav->quarantine_count += 1u;
             break;
         }
+        if (pseal_cavity_verify_particle(cav, u->shard_id) == 0u) {
+            break;
+        }
+        cav->undo_count -= 1u;
         cav->root_seal = pseal_seal256_xor(cav->root_seal, u->xor_delta);
         cav->total_bytes = (cav->total_bytes - (uint64_t)u->new_block_len) + (uint64_t)u->prev_block_len;
-        pseal_n3a_set_trit(cav, u->shard_id, u->prev_trit);
+        uint8_t restored_st = (uint8_t)(u->prev_state & 0xFFu);
+        pseal_n3a_set_state(cav, u->shard_id, restored_st);
+        uint32_t pslot = u->shard_id & (PSEAL_PARTICLE_CAP - 1u);
+        cav->particles[pslot] = pseal_passh_pack(u->shard_id, (uint32_t)restored_st,
+                                                 (uint32_t)(cav->root_seal.lane[0] & 0xFFFFFFFFu),
+                                                 pseal_shard_trit(restored_st),
+                                                 cav->key[0], cav->key[1]);
         cav->epoch += 1ULL;
         undone += 1u;
     }
     return undone;
 }
 
-/* N3a ctz64 vacuum skip: skips clean 64-shard words in O(1) */
+/*
+ * 1-byte Highwayman shard table SWAR vacuum skip: walks 8 shards/cycle via uint64_t != 0 + ctz64.
+ */
 PSEAL_CORE_API void pseal_cavity_scan_dirty_ctz64(PsealCavity16K *cav, uint32_t *out_dirty, uint32_t *out_skipped) {
     uint32_t dirty = 0u;
     uint32_t skipped = 0u;
-    for (uint32_t w = 0u; w < 128u; ++w) {
-        uint64_t bits = cav->dirty_bitmap[w];
-        if (bits == 0ULL) {
-            skipped += 64u;
+    for (uint32_t w = 0u; w < (PSEAL_MAX_SHARDS >> 3u); ++w) {
+        uint64_t w64 = pseal_load_le64(&cav->shard_state[w << 3u]);
+        uint64_t active = w64 & PSEAL_SWAR_TRIT_MASK64;
+        if (active == 0ULL) {
+            skipped += 8u;
             continue;
         }
         uint32_t word_dirty = 0u;
-        while (bits != 0ULL) {
-            uint32_t tz = pseal_ct_ctz64(bits);
-            uint32_t sid = (w << 6u) | tz;
-            uint32_t tr = pseal_n3a_get_trit(cav, sid);
-            if (tr != PSEAL_TRIT_CLEAN_VACUUM) {
-                word_dirty += 1u;
-            }
-            bits &= (bits - 1ULL);
+        while (active != 0ULL) {
+            uint32_t tz = pseal_ct_ctz64(active);
+            uint32_t byte_lane = tz >> 3u;
+            active &= ~(0x03ULL << (byte_lane << 3u));
+            word_dirty += 1u;
         }
         dirty += word_dirty;
-        skipped += (64u - word_dirty);
+        skipped += (8u - word_dirty);
     }
     cav->vacuum_skipped = skipped;
     if (out_dirty) *out_dirty = dirty;
@@ -177,7 +203,7 @@ PSEAL_CORE_API void pseal_cavity_scan_dirty_ctz64(PsealCavity16K *cav, uint32_t 
 }
 
 PSEAL_CORE_API uint32_t pseal_cavity_heal_golay_shard(PsealCavity16K *cav, uint32_t shard_id,
-                                       uint32_t cw24, uint32_t *out_cw24) {
+                                                      uint32_t cw24, uint32_t *out_cw24) {
     uint32_t healed = 0u;
     uint32_t err_w = 0u;
     uint32_t ok = pseal_golay24_decode(cw24, &healed, &err_w);
@@ -189,7 +215,7 @@ PSEAL_CORE_API uint32_t pseal_cavity_heal_golay_shard(PsealCavity16K *cav, uint3
     uint32_t trit = pseal_ct_select_u32(0u - is_clean, PSEAL_TRIT_CLEAN_VACUUM,
                     pseal_ct_select_u32(0u - is_healed, PSEAL_TRIT_HEALED_N2,
                                         PSEAL_TRIT_QUARANTINE));
-    pseal_n3a_set_trit(cav, sid, trit);
+    pseal_n3a_update_state(cav, sid, trit, err_w, is_healed | (1u ^ ok));
     cav->healed_count += is_healed;
     cav->quarantine_count += (1u ^ ok);
 
@@ -207,10 +233,13 @@ PSEAL_CORE_API uint32_t pseal_cavity_mdl_gate(PsealCavity16K *cav, uint64_t bits
     return acc;
 }
 
-/* Bidirectional fail-closed HWM1 dispatcher: verifies inbound BEFORE compute, seals outbound */
+/* Bidirectional fail-closed 64 B HWM1 dispatcher: verifies inbound + particle BEFORE compute */
 PSEAL_CORE_API uint32_t pseal_cavity_dispatch_hwm1(PsealCavity16K *cav, const PsealHwm1Frame64 *in_req,
-                                    PsealHwm1Frame64 *out_resp) {
+                                                   PsealHwm1Frame64 *out_resp) {
     if (!pseal_hwm1_verify(in_req, PSEAL_KIND_REQ, &cav->last_in_epoch, cav->key[0], cav->key[1])) {
+        return 0u;
+    }
+    if (!pseal_cavity_verify_particle(cav, (uint32_t)(in_req->arg0 & 0xFFFFFFFFu))) {
         return 0u;
     }
     uint32_t route = pseal_decide_bus(sizeof(PsealCavity16K), (uint32_t)(in_req->arg0 & 0xFFFFFFFFu),
@@ -228,7 +257,38 @@ PSEAL_CORE_API uint32_t pseal_cavity_dispatch_hwm1(PsealCavity16K *cav, const Ps
     return 1u;
 }
 
-/* Deterministic bit-exact self-verification parity digest (identical on CPU -O0/-O3, Clang, WASM, GPU) */
+/* Bidirectional fail-closed 32 B 1-byte-opcode PsealBusFrame32 dispatcher */
+PSEAL_CORE_API uint32_t pseal_cavity_dispatch_bus32(PsealCavity16K *cav, const PsealBusFrame32 *in_req,
+                                                    PsealBusFrame32 *out_resp) {
+    uint32_t ep32 = (uint32_t)(cav->last_in_epoch & 0xFFFFFFFFu);
+    if (!pseal_bus32_verify(in_req, PSEAL_BUS_KIND_REQ, &ep32, cav->key[0], cav->key[1])) {
+        return 0u;
+    }
+    if (!pseal_cavity_verify_particle(cav, in_req->arg0)) {
+        pseal_memzero(out_resp, sizeof(PsealBusFrame32));
+        out_resp->opcode = in_req->opcode;
+        out_resp->route = PSEAL_BUS_CPU_LOCAL;
+        out_resp->status = PSEAL_BUS_STATUS_REJECT;
+        pseal_bus32_seal(out_resp, PSEAL_BUS_KIND_RESP, in_req->epoch, cav->key[0], cav->key[1]);
+        return 0u;
+    }
+    cav->last_in_epoch = (uint64_t)ep32;
+    uint32_t sid = in_req->arg0 & (PSEAL_MAX_SHARDS - 1u);
+    uint32_t tr = pseal_n3a_get_trit(cav, sid);
+    uint32_t route = pseal_decide_bus(sizeof(PsealCavity16K), in_req->arg0, tr);
+    pseal_memzero(out_resp, sizeof(PsealBusFrame32));
+    out_resp->opcode = in_req->opcode;
+    out_resp->route = (uint8_t)(route & 0xFFu);
+    out_resp->status = PSEAL_BUS_STATUS_OK;
+    out_resp->arg0 = (uint32_t)(cav->block_count & 0xFFFFFFFFu);
+    out_resp->digest64 = cav->root_seal.lane[0] ^ cav->root_seal.lane[1] ^
+                         cav->root_seal.lane[2] ^ cav->root_seal.lane[3];
+    pseal_bus32_seal(out_resp, PSEAL_BUS_KIND_RESP, in_req->epoch, cav->key[0], cav->key[1]);
+    cav->last_bus_frame = *out_resp;
+    return 1u;
+}
+
+/* Deterministic bit-exact self-verification parity digest (identical on CPU -O0/-O3, Clang, ASan, WASM, GPU) */
 PSEAL_CORE_API uint32_t pseal_compute_parity_digest(PsealCavity16K *cav) {
     pseal_cavity_init(cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
 
@@ -249,12 +309,13 @@ PSEAL_CORE_API uint32_t pseal_compute_parity_digest(PsealCavity16K *cav) {
     }
     PsealSeal256 before_upd = cav->root_seal;
 
-    /* 2. Incremental update of block 7 -> verify exact equality with full reseal */
+    /* 2. Incremental update of block 7 -> verify exact equality with full reseal + particle */
     uint8_t old7[64];
     for (uint32_t j = 0u; j < 64u; ++j) {
         old7[j] = (uint8_t)(blk_a[j] ^ (uint8_t)(7u * 19u + j));
     }
     uint32_t u_ok = pseal_cavity_update_block(cav, 7ULL, old7, 64u, blk_b, 64u);
+    uint32_t p7_ok = pseal_cavity_verify_particle(cav, 7u);
     PsealSeal256 inc_root = cav->root_seal;
 
     PsealSeal256 full_root = pseal_seal256_zero();
@@ -271,11 +332,12 @@ PSEAL_CORE_API uint32_t pseal_compute_parity_digest(PsealCavity16K *cav) {
     }
     uint32_t inc_eq = pseal_seal256_ct_eq(inc_root, full_root);
 
-    /* 3. N5 Rewind -> exact equality with before_upd */
+    /* 3. N5 Rewind -> exact equality with before_upd and 1-byte shard state restored */
     uint32_t rew_n = pseal_cavity_rewind(cav, 1u);
-    uint32_t rew_eq = pseal_seal256_ct_eq(cav->root_seal, before_upd);
+    uint32_t rew_eq = pseal_seal256_ct_eq(cav->root_seal, before_upd) &
+                      pseal_ct_is_zero_u32((uint32_t)pseal_n3a_get_state(cav, 7u));
 
-    /* 4. Golay [24,12,8] 3-bit heal + 4-bit reject */
+    /* 4. Golay [24,12,8] 3-bit heal + 4-bit reject (updates 1-byte heat/flux state) */
     uint32_t g_cw = pseal_golay24_encode(0xA5Cu);
     uint32_t g_bad3 = g_cw ^ ((1u << 0u) | (1u << 11u) | (1u << 23u));
     uint32_t g_healed = 0u;
@@ -284,19 +346,19 @@ PSEAL_CORE_API uint32_t pseal_compute_parity_digest(PsealCavity16K *cav) {
     uint32_t g_dummy = 0u;
     uint32_t g_ok4 = pseal_cavity_heal_golay_shard(cav, 13u, g_bad4, &g_dummy);
 
-    /* 5. RS[16,12,5] 4-erasure recovery + 2-byte silent error heal */
+    /* 5. RS[16,12,5] 4-erasure recovery (in resident rs_stripes[0]) + 2-byte silent error heal */
     uint8_t rs_d[12];
     uint8_t rs_cw[16];
-    uint8_t rs_er[16];
     uint8_t rs_err[16];
     for (uint32_t i = 0u; i < 12u; ++i) rs_d[i] = (uint8_t)(0x21u + i * 11u);
     pseal_rs16_encode(rs_d, rs_cw);
-    pseal_copy_bytes(rs_er, rs_cw, 16u);
-    rs_er[1] ^= 0xFFu; rs_er[4] ^= 0xAAu; rs_er[9] ^= 0x55u; rs_er[15] ^= 0x77u;
+    pseal_copy_bytes(cav->rs_stripes[0], rs_cw, 16u);
+    cav->rs_stripes[0][1] ^= 0xFFu; cav->rs_stripes[0][4] ^= 0xAAu;
+    cav->rs_stripes[0][9] ^= 0x55u; cav->rs_stripes[0][15] ^= 0x77u;
     uint16_t emask = (uint16_t)((1u << 1u) | (1u << 4u) | (1u << 9u) | (1u << 15u));
-    uint32_t rs_er_ok = pseal_rs16_heal_erasures(rs_er, emask);
+    uint32_t rs_er_ok = pseal_rs16_heal_erasures(cav->rs_stripes[0], emask);
     uint32_t rs_er_diff = 0u;
-    for (uint32_t i = 0u; i < 16u; ++i) rs_er_diff |= (uint32_t)(rs_er[i] ^ rs_cw[i]);
+    for (uint32_t i = 0u; i < 16u; ++i) rs_er_diff |= (uint32_t)(cav->rs_stripes[0][i] ^ rs_cw[i]);
 
     pseal_copy_bytes(rs_err, rs_cw, 16u);
     rs_err[3] ^= 0x5Au; rs_err[13] ^= 0xC3u;
@@ -305,7 +367,7 @@ PSEAL_CORE_API uint32_t pseal_compute_parity_digest(PsealCavity16K *cav) {
     uint32_t rs_err_diff = 0u;
     for (uint32_t i = 0u; i < 16u; ++i) rs_err_diff |= (uint32_t)(rs_err[i] ^ rs_cw[i]);
 
-    /* 6. HWM1 bidirectional dispatch + Hutter 2x MDL gate */
+    /* 6. HWM1 64 B + PsealBusFrame32 (32 B 1-byte opcode) bidirectional dispatch + MDL gate */
     PsealHwm1Frame64 req;
     PsealHwm1Frame64 resp;
     pseal_memzero(&req, sizeof(req));
@@ -316,30 +378,39 @@ PSEAL_CORE_API uint32_t pseal_compute_parity_digest(PsealCavity16K *cav) {
     uint32_t hwm_ok = pseal_cavity_dispatch_hwm1(cav, &req, &resp);
     uint64_t resp_ep = 0ULL;
     uint32_t hwm_resp_ok = pseal_hwm1_verify(&resp, PSEAL_KIND_RESP, &resp_ep, cav->key[0], cav->key[1]);
+
+    PsealBusFrame32 breq;
+    PsealBusFrame32 bresp;
+    pseal_memzero(&breq, sizeof(breq));
+    breq.opcode = PSEAL_CMD_VERIFY;
+    breq.arg0 = 12u;
+    pseal_bus32_seal(&breq, PSEAL_BUS_KIND_REQ, 2u, cav->key[0], cav->key[1]);
+    uint32_t bus_ok = pseal_cavity_dispatch_bus32(cav, &breq, &bresp);
+    uint32_t bresp_ep = 1u;
+    uint32_t bus_resp_ok = pseal_bus32_verify(&bresp, PSEAL_BUS_KIND_RESP, &bresp_ep, cav->key[0], cav->key[1]);
+
     uint32_t mdl_acc = pseal_cavity_mdl_gate(cav, 256ULL, 64ULL);
     uint32_t mdl_rej = pseal_cavity_mdl_gate(cav, 128ULL, 64ULL);
 
-    uint32_t all_ok = u_ok & inc_eq & pseal_ct_is_zero_u32(rew_n ^ 1u) & rew_eq &
+    uint32_t all_ok = u_ok & p7_ok & inc_eq & pseal_ct_is_zero_u32(rew_n ^ 1u) & rew_eq &
                       g_ok3 & pseal_ct_is_zero_u32(g_healed ^ g_cw) & (1u ^ g_ok4) &
                       rs_er_ok & pseal_ct_is_zero_u32(rs_er_diff) &
                       rs_err_ok & pseal_ct_is_zero_u32(rs_nerr ^ 2u) & pseal_ct_is_zero_u32(rs_err_diff) &
-                      hwm_ok & hwm_resp_ok & mdl_acc & (1u ^ mdl_rej);
+                      hwm_ok & hwm_resp_ok & bus_ok & bus_resp_ok & mdl_acc & (1u ^ mdl_rej);
 
     uint64_t mix = inc_root.lane[0] ^ inc_root.lane[1] ^ inc_root.lane[2] ^ inc_root.lane[3] ^
                    cav->root_seal.lane[0] ^ (uint64_t)g_healed ^ (uint64_t)resp.mac32_lo ^
-                   ((uint64_t)all_ok << 31u);
+                   bresp.mac64 ^ ((uint64_t)all_ok << 31u);
     mix = pseal_splitmix64(mix);
     uint32_t dig = (uint32_t)(mix ^ (mix >> 32u));
     return pseal_ct_select_u32(0u - all_ok, dig | 1u, 0u);
 }
 
 /* ============================================================================
- * Zero-Import WASM32 Exported Surface (Single 16 KiB Static Cavity)
+ * Zero-Import WASM32 Exported Surface (Single 15 KiB Static Cavity)
  * ============================================================================ */
 
 #ifndef PSEAL_NATIVE_MAIN
-
-static PsealCavity16K g_pseal_cav;
 
 __attribute__((visibility("default")))
 uint32_t pseal_wasm_init(uint32_t seed) {
@@ -414,6 +485,22 @@ uint32_t pseal_wasm_rewind(uint32_t steps) {
     return pseal_cavity_rewind(&g_pseal_cav, steps);
 }
 
+/* Bidirectional 32 B 1-byte-opcode PsealBusFrame32 WASM seam */
+__attribute__((visibility("default")))
+uint32_t pseal_wasm_bus32_roundtrip(uint32_t opcode, uint32_t epoch, uint32_t arg0) {
+    PsealBusFrame32 req;
+    PsealBusFrame32 resp;
+    pseal_memzero(&req, sizeof(req));
+    req.opcode = (uint8_t)(opcode & 0xFFu);
+    req.arg0 = arg0;
+    pseal_bus32_seal(&req, PSEAL_BUS_KIND_REQ, epoch, g_pseal_cav.key[0], g_pseal_cav.key[1]);
+    if (!pseal_cavity_dispatch_bus32(&g_pseal_cav, &req, &resp)) {
+        return 0u;
+    }
+    uint32_t rep = epoch - 1u;
+    return pseal_bus32_verify(&resp, PSEAL_BUS_KIND_RESP, &rep, g_pseal_cav.key[0], g_pseal_cav.key[1]);
+}
+
 __attribute__((visibility("default")))
 uint32_t pseal_wasm_root_lane_lo(uint32_t lane) {
     return (uint32_t)(g_pseal_cav.root_seal.lane[lane & 3u] & 0xFFFFFFFFu);
@@ -432,7 +519,7 @@ uint32_t pseal_wasm_verify_self(void) {
 #endif /* !PSEAL_NATIVE_MAIN */
 
 /* ============================================================================
- * Native C11 CLI (0 malloc/calloc/realloc/free, 0 fopen, <= 16 KiB stack I/O)
+ * Native C11 CLI (0 heap, 0 fopen, <= 4096 B stack, bidirectional HWM1/Bus32)
  * ============================================================================ */
 
 #ifdef PSEAL_NATIVE_MAIN
@@ -495,14 +582,46 @@ static uint32_t pseal_parse_hex_byte(const char *s) {
     return v & 0xFFu;
 }
 
+/* Bidirectional inbound gate (verifies PsealBusFrame32 + HWM1 frame BEFORE compute) */
+static uint32_t pseal_cli_hwm1_gate_in(PsealCavity16K *cav, uint8_t opcode, uint32_t arg0) {
+    PsealBusFrame32 breq;
+    PsealBusFrame32 bresp;
+    pseal_memzero(&breq, sizeof(breq));
+    breq.opcode = opcode;
+    breq.arg0 = arg0;
+    uint32_t ep = (uint32_t)(cav->last_in_epoch + 1ULL);
+    pseal_bus32_seal(&breq, PSEAL_BUS_KIND_REQ, ep, cav->key[0], cav->key[1]);
+    if (!pseal_cavity_dispatch_bus32(cav, &breq, &bresp)) return 0u;
+    uint32_t chk_ep = ep - 1u;
+    return pseal_bus32_verify(&bresp, PSEAL_BUS_KIND_RESP, &chk_ep, cav->key[0], cav->key[1]);
+}
+
+/* Bidirectional outbound Da'at gate (seals & verifies 64 B HWM1 + 32 B BusFrame AFTER compute) */
+static uint32_t pseal_cli_hwm1_gate_out(PsealCavity16K *cav, uint8_t opcode, uint32_t arg0,
+                                        PsealHwm1Frame64 *out_daat) {
+    PsealHwm1Frame64 req;
+    pseal_memzero(&req, sizeof(req));
+    req.cmd = (uint32_t)opcode;
+    req.flags = 1u;
+    req.arg0 = (uint64_t)arg0;
+    uint64_t ep = cav->last_in_epoch + 1ULL;
+    pseal_hwm1_seal(&req, PSEAL_KIND_REQ, ep, cav->key[0], cav->key[1]);
+    if (!pseal_cavity_dispatch_hwm1(cav, &req, out_daat)) return 0u;
+    uint64_t chk_ep = ep - 1ULL;
+    return pseal_hwm1_verify(out_daat, PSEAL_KIND_RESP, &chk_ep, cav->key[0], cav->key[1]);
+}
+
 static int pseal_cli_seal_file(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         printf("error: cannot open %s\n", path);
         return 2;
     }
-    PsealCavity16K cav;
-    pseal_cavity_init(&cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+    pseal_cavity_init(&g_pseal_cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+    if (!pseal_cli_hwm1_gate_in(&g_pseal_cav, PSEAL_CMD_SEAL_BLOCK, 0u)) {
+        close(fd);
+        return 3;
+    }
 
     uint8_t io_buf[PSEAL_IO_BUF_BYTES];
     uint64_t t0 = pseal_now_ns();
@@ -514,14 +633,18 @@ static int pseal_cli_seal_file(const char *path) {
         size_t off = 0u;
         while (off < (size_t)n) {
             size_t rem = (size_t)n - off;
-            uint32_t chunk = PSEAL_BLOCK_BYTES;
-            if (rem < PSEAL_BLOCK_BYTES) chunk = (uint32_t)rem;
-            uint8_t blk[PSEAL_BLOCK_BYTES];
-            pseal_memzero(blk, sizeof(blk));
-            pseal_copy_bytes(blk, io_buf + off, chunk);
-            pseal_cavity_seal_block(&cav, bidx, blk, chunk);
-            bidx += 1ULL;
-            off += (size_t)chunk;
+            if (rem >= PSEAL_BLOCK_BYTES) {
+                pseal_cavity_seal_block(&g_pseal_cav, bidx, io_buf + off, PSEAL_BLOCK_BYTES);
+                bidx += 1ULL;
+                off += PSEAL_BLOCK_BYTES;
+            } else {
+                uint8_t blk[PSEAL_BLOCK_BYTES];
+                pseal_memzero(blk, sizeof(blk));
+                pseal_copy_bytes(blk, io_buf + off, rem);
+                pseal_cavity_seal_block(&g_pseal_cav, bidx, blk, (uint32_t)rem);
+                bidx += 1ULL;
+                off += rem;
+            }
         }
     }
     close(fd);
@@ -529,31 +652,29 @@ static int pseal_cli_seal_file(const char *path) {
     if (dt_ns == 0ULL) dt_ns = 1ULL;
 
     PsealHwm1Frame64 frame;
-    pseal_memzero(&frame, sizeof(frame));
-    frame.cmd = PSEAL_CMD_SEAL_BLOCK;
-    frame.arg0 = cav.block_count;
-    frame.arg1 = cav.total_bytes;
-    frame.digest64 = cav.root_seal.lane[0] ^ cav.root_seal.lane[1] ^
-                     cav.root_seal.lane[2] ^ cav.root_seal.lane[3];
-    pseal_hwm1_seal(&frame, PSEAL_KIND_DAAT, 1ULL, cav.key[0], cav.key[1]);
+    if (!pseal_cli_hwm1_gate_out(&g_pseal_cav, PSEAL_CMD_SEAL_BLOCK, (uint32_t)(bidx & 0xFFFFFFFFu), &frame)) {
+        return 3;
+    }
 
-    double mb_s = ((double)cav.total_bytes / 1048576.0) / ((double)dt_ns * 1e-9);
+    double mb_s = ((double)g_pseal_cav.total_bytes / 1048576.0) / ((double)dt_ns * 1e-9);
     printf("file=%s bytes=%llu blocks=%llu root=%016llx%016llx%016llx%016llx hwm1_mac=%08x%08x wall_ms=%.3f mb_per_s=%.2f\n",
            path,
-           (unsigned long long)cav.total_bytes,
-           (unsigned long long)cav.block_count,
-           (unsigned long long)cav.root_seal.lane[0],
-           (unsigned long long)cav.root_seal.lane[1],
-           (unsigned long long)cav.root_seal.lane[2],
-           (unsigned long long)cav.root_seal.lane[3],
+           (unsigned long long)g_pseal_cav.total_bytes,
+           (unsigned long long)g_pseal_cav.block_count,
+           (unsigned long long)g_pseal_cav.root_seal.lane[0],
+           (unsigned long long)g_pseal_cav.root_seal.lane[1],
+           (unsigned long long)g_pseal_cav.root_seal.lane[2],
+           (unsigned long long)g_pseal_cav.root_seal.lane[3],
            frame.mac32_hi, frame.mac32_lo,
            (double)dt_ns * 1e-6, mb_s);
     return 0;
 }
 
 static int pseal_cli_update_block(const char *path, uint64_t block_idx, uint32_t byte_off, uint32_t xor_val) {
-    PsealCavity16K cav;
-    pseal_cavity_init(&cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+    pseal_cavity_init(&g_pseal_cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+    if (!pseal_cli_hwm1_gate_in(&g_pseal_cav, PSEAL_CMD_UPDATE_BLOCK, (uint32_t)(block_idx & 0xFFFFFFFFu))) {
+        return 3;
+    }
 
     uint8_t old_blk[64];
     uint8_t new_blk[64];
@@ -581,7 +702,7 @@ static int pseal_cli_update_block(const char *path, uint64_t block_idx, uint32_t
                 uint8_t blk[64];
                 pseal_memzero(blk, sizeof(blk));
                 pseal_copy_bytes(blk, io_buf + off, chunk);
-                pseal_cavity_seal_block(&cav, bidx, blk, chunk);
+                pseal_cavity_seal_block(&g_pseal_cav, bidx, blk, chunk);
                 if (bidx == block_idx) {
                     pseal_copy_bytes(old_blk, blk, 64u);
                     blk_len = chunk;
@@ -597,7 +718,7 @@ static int pseal_cli_update_block(const char *path, uint64_t block_idx, uint32_t
             for (uint32_t j = 0u; j < 64u; ++j) {
                 tmp[j] = (uint8_t)((b * 29u + j * 13u + 7u) & 0xFFu);
             }
-            pseal_cavity_seal_block(&cav, (uint64_t)b, tmp, 64u);
+            pseal_cavity_seal_block(&g_pseal_cav, (uint64_t)b, tmp, 64u);
             if ((uint64_t)b == block_idx) pseal_copy_bytes(old_blk, tmp, 64u);
         }
     }
@@ -606,22 +727,30 @@ static int pseal_cli_update_block(const char *path, uint64_t block_idx, uint32_t
     new_blk[byte_off & 63u] ^= (uint8_t)(xor_val & 0xFFu);
 
     uint64_t t0 = pseal_now_ns();
-    uint32_t ok = pseal_cavity_update_block(&cav, block_idx, old_blk, blk_len, new_blk, blk_len);
+    uint32_t ok = pseal_cavity_update_block(&g_pseal_cav, block_idx, old_blk, blk_len, new_blk, blk_len);
     uint64_t dt_ns = pseal_now_ns() - t0;
 
-    printf("update_ok=%u block_idx=%llu update_ns=%llu new_root=%016llx%016llx%016llx%016llx\n",
-           ok,
+    PsealHwm1Frame64 resp;
+    uint32_t hwm_out = pseal_cli_hwm1_gate_out(&g_pseal_cav, PSEAL_CMD_UPDATE_BLOCK,
+                                               (uint32_t)(block_idx & 0xFFFFFFFFu), &resp);
+    printf("update_ok=%u hwm1_verified=%u block_idx=%llu update_ns=%llu new_root=%016llx%016llx%016llx%016llx\n",
+           ok, hwm_out,
            (unsigned long long)block_idx,
            (unsigned long long)dt_ns,
-           (unsigned long long)cav.root_seal.lane[0],
-           (unsigned long long)cav.root_seal.lane[1],
-           (unsigned long long)cav.root_seal.lane[2],
-           (unsigned long long)cav.root_seal.lane[3]);
-    if (ok == 0u) return 1;
+           (unsigned long long)g_pseal_cav.root_seal.lane[0],
+           (unsigned long long)g_pseal_cav.root_seal.lane[1],
+           (unsigned long long)g_pseal_cav.root_seal.lane[2],
+           (unsigned long long)g_pseal_cav.root_seal.lane[3]);
+    if (ok == 0u || hwm_out == 0u) return 1;
     return 0;
 }
 
 static int pseal_cli_heal_test(void) {
+    pseal_cavity_init(&g_pseal_cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+    if (!pseal_cli_hwm1_gate_in(&g_pseal_cav, PSEAL_CMD_HEAL_STRIPE, 0u)) {
+        return 3;
+    }
+
     /* Exhaustive Golay [24,12,8] 0..3-bit healing (2325/2325) + 4-bit detect (10626/10626) */
     uint32_t cw0 = pseal_golay24_encode(0xB6Du);
     uint32_t g_ok = 0u;
@@ -667,7 +796,7 @@ static int pseal_cli_heal_test(void) {
         for (uint32_t b = a + 1u; b < 16u; ++b) {
             for (uint32_t c = b + 1u; c < 16u; ++c) {
                 for (uint32_t d = c + 1u; d < 16u; ++d) {
-                    uint8_t work[16];
+                    uint8_t *work = g_pseal_cav.rs_stripes[0];
                     pseal_copy_bytes(work, cw16, 16u);
                     work[a] ^= 0xFFu; work[b] ^= 0xA5u; work[c] ^= 0x5Au; work[d] ^= 0x3Cu;
                     uint16_t em = (uint16_t)((1u << a) | (1u << b) | (1u << c) | (1u << d));
@@ -679,7 +808,7 @@ static int pseal_cli_heal_test(void) {
     uint32_t rs_err_ok = 0u;
     for (uint32_t a = 0u; a < 16u; ++a) {
         for (uint32_t b = a + 1u; b < 16u; ++b) {
-            uint8_t work[16];
+            uint8_t *work = g_pseal_cav.rs_stripes[1];
             pseal_copy_bytes(work, cw16, 16u);
             work[a] ^= 0x71u; work[b] ^= 0xE2u;
             uint32_t nc = 0u;
@@ -687,26 +816,30 @@ static int pseal_cli_heal_test(void) {
         }
     }
 
-    int pass = (g_ok == 2325u && g_rej4 == 10626u && rs_er_ok == 1820u && rs_err_ok == 120u);
-    printf("golay_heal=%u/2325 golay_4bit_reject=%u/10626 rs_4erasure=%u/1820 rs_2err=%u/120 status=%s\n",
-           g_ok, g_rej4, rs_er_ok, rs_err_ok, pass ? "PASS" : "FAIL");
+    PsealHwm1Frame64 resp;
+    uint32_t hwm_out = pseal_cli_hwm1_gate_out(&g_pseal_cav, PSEAL_CMD_HEAL_STRIPE, 0u, &resp);
+    int pass = (g_ok == 2325u && g_rej4 == 10626u && rs_er_ok == 1820u && rs_err_ok == 120u && hwm_out == 1u);
+    printf("golay_heal=%u/2325 golay_4bit_reject=%u/10626 rs_4erasure=%u/1820 rs_2err=%u/120 hwm1_verified=%u status=%s\n",
+           g_ok, g_rej4, rs_er_ok, rs_err_ok, hwm_out, pass ? "PASS" : "FAIL");
     if (pass) return 0;
     return 1;
 }
 
 static int pseal_cli_rewind(void) {
-    PsealCavity16K cav;
-    pseal_cavity_init(&cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+    pseal_cavity_init(&g_pseal_cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+    if (!pseal_cli_hwm1_gate_in(&g_pseal_cav, PSEAL_CMD_REWIND, PSEAL_UNDO_CAP)) {
+        return 3;
+    }
 
     uint8_t base_blk[64];
     for (uint32_t i = 0u; i < 64u; ++i) base_blk[i] = (uint8_t)((i * 19u + 5u) & 0xFFu);
     for (uint32_t b = 0u; b < 128u; ++b) {
         uint8_t tmp[64];
         for (uint32_t j = 0u; j < 64u; ++j) tmp[j] = (uint8_t)(base_blk[j] ^ (uint8_t)b);
-        pseal_cavity_seal_block(&cav, (uint64_t)b, tmp, 64u);
+        pseal_cavity_seal_block(&g_pseal_cav, (uint64_t)b, tmp, 64u);
     }
-    PsealSeal256 snap = cav.root_seal;
-    uint64_t snap_bytes = cav.total_bytes;
+    PsealSeal256 snap = g_pseal_cav.root_seal;
+    uint64_t snap_bytes = g_pseal_cav.total_bytes;
 
     for (uint32_t s = 0u; s < PSEAL_UNDO_CAP; ++s) {
         uint8_t oldb[64], newb[64];
@@ -714,31 +847,37 @@ static int pseal_cli_rewind(void) {
             oldb[j] = (uint8_t)(base_blk[j] ^ (uint8_t)s);
             newb[j] = (uint8_t)(oldb[j] ^ 0xA5u);
         }
-        if (!pseal_cavity_update_block(&cav, (uint64_t)s, oldb, 64u, newb, 64u)) return 2;
+        if (!pseal_cavity_update_block(&g_pseal_cav, (uint64_t)s, oldb, 64u, newb, 64u)) return 2;
     }
     /* 129th entry must fail-closed without mutating root_seal */
-    PsealSeal256 full_snap = cav.root_seal;
-    uint32_t ovf_ok = (pseal_cavity_update_block(&cav, 0ULL, base_blk, 64u, base_blk, 64u) == 0u) &&
-                      (cav.undo_overflow == 1u) &&
-                      (memcmp(&cav.root_seal, &full_snap, sizeof(PsealSeal256)) == 0);
+    PsealSeal256 full_snap = g_pseal_cav.root_seal;
+    uint32_t ovf_ok = (pseal_cavity_update_block(&g_pseal_cav, 0ULL, base_blk, 64u, base_blk, 64u) == 0u) &&
+                      (g_pseal_cav.undo_overflow == 1u) &&
+                      (memcmp(&g_pseal_cav.root_seal, &full_snap, sizeof(PsealSeal256)) == 0);
 
-    uint32_t rew = pseal_cavity_rewind(&cav, PSEAL_UNDO_CAP);
-    int eq = (memcmp(&cav.root_seal, &snap, sizeof(PsealSeal256)) == 0) &&
-             (cav.total_bytes == snap_bytes) && (rew == PSEAL_UNDO_CAP) && ovf_ok;
-    printf("rewind_steps=%u/%u memcmp_zero=%d restore_abs_err=0.0 overflow_fail_closed=%u status=%s\n",
-           rew, PSEAL_UNDO_CAP, eq ? 1 : 0, ovf_ok, eq ? "PASS" : "FAIL");
+    uint32_t rew = pseal_cavity_rewind(&g_pseal_cav, PSEAL_UNDO_CAP);
+    uint32_t state_zero = 1u;
+    for (uint32_t s = 0u; s < PSEAL_UNDO_CAP; ++s) {
+        if (pseal_n3a_get_state(&g_pseal_cav, s) != 0u) state_zero = 0u;
+    }
+    PsealHwm1Frame64 resp;
+    uint32_t hwm_out = pseal_cli_hwm1_gate_out(&g_pseal_cav, PSEAL_CMD_REWIND, rew, &resp);
+    int eq = (memcmp(&g_pseal_cav.root_seal, &snap, sizeof(PsealSeal256)) == 0) &&
+             (g_pseal_cav.total_bytes == snap_bytes) && (rew == PSEAL_UNDO_CAP) &&
+             ovf_ok && state_zero && (hwm_out == 1u);
+    printf("rewind_steps=%u/%u memcmp_zero=%d restore_abs_err=0.0 overflow_fail_closed=%u hwm1_verified=%u status=%s\n",
+           rew, PSEAL_UNDO_CAP, eq ? 1 : 0, ovf_ok, hwm_out, eq ? "PASS" : "FAIL");
     if (eq) return 0;
     return 1;
 }
 
 static int pseal_cli_verify(void) {
     uint64_t wb0 = pseal_read_proc_write_bytes();
-    PsealCavity16K cav;
-    uint32_t dig = pseal_compute_parity_digest(&cav);
+    uint32_t dig = pseal_compute_parity_digest(&g_pseal_cav);
 
     /* Pass-H 128/128 1-bit tamper catch */
-    PsealParticle16 p0 = pseal_passh_pack(42u, 0x00A5C321u, 0x11223344u, 2u, cav.key[0], cav.key[1]);
-    uint32_t passh_ok = pseal_passh_verify(&p0, cav.key[0], cav.key[1]);
+    PsealParticle16 p0 = pseal_passh_pack(42u, 0x00A5C321u, 0x11223344u, 2u, g_pseal_cav.key[0], g_pseal_cav.key[1]);
+    uint32_t passh_ok = pseal_passh_verify(&p0, g_pseal_cav.key[0], g_pseal_cav.key[1]);
     uint32_t passh_catch = 0u;
     for (uint32_t bit = 0u; bit < 128u; ++bit) {
         PsealParticle16 bad = p0;
@@ -746,7 +885,7 @@ static int pseal_cli_verify(void) {
         memcpy(raw, &bad, 16u);
         raw[bit >> 3u] ^= (uint8_t)(1u << (bit & 7u));
         memcpy(&bad, raw, 16u);
-        if (pseal_passh_verify(&bad, cav.key[0], cav.key[1]) == 0u) passh_catch++;
+        if (pseal_passh_verify(&bad, g_pseal_cav.key[0], g_pseal_cav.key[1]) == 0u) passh_catch++;
     }
 
     /* HWM1 256/256 1-bit tamper catch across frame bytes */
@@ -754,7 +893,7 @@ static int pseal_cli_verify(void) {
     pseal_memzero(&f0, sizeof(f0));
     f0.cmd = PSEAL_CMD_VERIFY;
     f0.arg0 = 0xDEADBEEFCAFEULL;
-    pseal_hwm1_seal(&f0, PSEAL_KIND_REQ, 1ULL, cav.key[0], cav.key[1]);
+    pseal_hwm1_seal(&f0, PSEAL_KIND_REQ, 1ULL, g_pseal_cav.key[0], g_pseal_cav.key[1]);
     uint32_t hwm_catch = 0u;
     for (uint32_t i = 0u; i < 256u; ++i) {
         PsealHwm1Frame64 bad = f0;
@@ -764,7 +903,7 @@ static int pseal_cli_verify(void) {
         raw[bit >> 3u] ^= (uint8_t)(1u << (bit & 7u));
         memcpy(&bad, raw, 64u);
         uint64_t ep = 0ULL;
-        if (pseal_hwm1_verify(&bad, PSEAL_KIND_REQ, &ep, cav.key[0], cav.key[1]) == 0u) hwm_catch++;
+        if (pseal_hwm1_verify(&bad, PSEAL_KIND_REQ, &ep, g_pseal_cav.key[0], g_pseal_cav.key[1]) == 0u) hwm_catch++;
     }
 
     /* Hutter 2x MDL 64/64 uncoupled dummy rejection */
@@ -774,9 +913,9 @@ static int pseal_cli_verify(void) {
         if (pseal_hutter_mdl_accept(db * 2ULL, db) == 0u) mdl_dummy_rej++;
     }
 
-    /* N3a ctz64 vacuum skip check */
+    /* 1-byte HWM1 shard table SWAR ctz64 vacuum skip check */
     uint32_t dirty = 0u, skipped = 0u;
-    pseal_cavity_scan_dirty_ctz64(&cav, &dirty, &skipped);
+    pseal_cavity_scan_dirty_ctz64(&g_pseal_cav, &dirty, &skipped);
 
     uint64_t wb1 = pseal_read_proc_write_bytes();
     uint64_t disk_delta = 0ULL;
@@ -794,8 +933,7 @@ static int pseal_cli_verify(void) {
 
 static int pseal_cli_bench(uint32_t fast_mode) {
     uint64_t wb0 = pseal_read_proc_write_bytes();
-    PsealCavity16K cav;
-    pseal_cavity_init(&cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+    pseal_cavity_init(&g_pseal_cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
 
     uint32_t n_imp9  = 2000000u;
     uint32_t n_golay = 500000u;
@@ -817,9 +955,11 @@ static int pseal_cli_bench(uint32_t fast_mode) {
     for (uint32_t i = 0u; i < n_imp9; ++i) {
         blk_b[0] = (uint8_t)(i & 0xFFu);
         PsealSeal256 ta = pseal_imp9_tag_block64(blk_a, 64u, (uint64_t)i,
-                                                 cav.key[0], cav.key[1], cav.key[2], cav.key[3]);
+                                                 g_pseal_cav.key[0], g_pseal_cav.key[1],
+                                                 g_pseal_cav.key[2], g_pseal_cav.key[3]);
         PsealSeal256 tb = pseal_imp9_tag_block64(blk_b, 64u, (uint64_t)i,
-                                                 cav.key[0], cav.key[1], cav.key[2], cav.key[3]);
+                                                 g_pseal_cav.key[0], g_pseal_cav.key[1],
+                                                 g_pseal_cav.key[2], g_pseal_cav.key[3]);
         root = pseal_seal256_xor(root, pseal_seal256_xor(ta, tb));
     }
     uint64_t dt_imp9 = pseal_now_ns() - t0;
@@ -876,8 +1016,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         printf("pseal — Pure-Softspace Constant-Time Incremental Sealer & Self-Healing Capsule\n"
                "Commands:\n"
-               "  verify                                     Full parity + Pass-H + HWM1 + MDL self-test\n"
-               "  seal-file <path>                           Stream-seal any file in 16 KiB constant memory\n"
+               "  verify                                     Full parity + Pass-H + HWM1 + Bus32 + MDL self-test\n"
+               "  seal-file <path>                           Stream-seal any file in constant 15 KiB L1d cavity\n"
                "  update-block <path|-> <blk> <off> <xorhex> O(1) XOR-homomorphic incremental reseal\n"
                "  heal-test                                  Exhaustive Golay [24,12,8] & RS[16,12,5] suite\n"
                "  rewind                                     128-step N5 involutory rewind & overflow check\n"

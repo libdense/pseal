@@ -205,6 +205,119 @@ theorem obstruction_thm1_log_volume_conservation (logM deltaH : Nat) (h : deltaH
     (logM - deltaH) + deltaH = logM := by
   omega
 
+/-- 1-byte Highwayman shard state: [2b N3a trit | 3b bit-rot heat | 3b heal/reseal flux]. -/
+def packShardState (trit heat flux : Nat) : Nat :=
+  (trit % 4) + 4 * (heat % 8) + 32 * (flux % 8)
+
+def unpackTrit (b : Nat) : Nat := b % 4
+def unpackHeat (b : Nat) : Nat := (b / 4) % 8
+def unpackFlux (b : Nat) : Nat := (b / 32) % 8
+
+/-- Theorem 13: 1-byte Hwm1ShardState packs [2b trit | 3b heat | 3b flux] losslessly in [0, 255]. -/
+theorem hwm1_shard_state_pack_roundtrip (trit heat flux : Nat) :
+    packShardState trit heat flux < 256 ∧
+    unpackTrit (packShardState trit heat flux) = trit % 4 ∧
+    unpackHeat (packShardState trit heat flux) = heat % 8 ∧
+    unpackFlux (packShardState trit heat flux) = flux % 8 := by
+  unfold packShardState unpackTrit unpackHeat unpackFlux
+  omega
+
+/-- Pack 8 1-byte Highwayman shard states into a 64-bit SWAR word (little-endian byte lanes). -/
+def swarTritMask64 : BitVec 64 := 0x0303030303030303#64
+
+def swarLaneTrit (w : BitVec 64) (lane : Nat) : BitVec 64 :=
+  (w >>> (lane * 8)) &&& 3#64
+
+private theorem swarMask_bit_true (k b : Nat) (hk : k < 8) (hb : b < 2) :
+    (0x0303030303030303#64).getLsbD (k * 8 + b) = true := by
+  match k, b with
+  | 0, 0 | 0, 1 | 1, 0 | 1, 1 | 2, 0 | 2, 1 | 3, 0 | 3, 1
+  | 4, 0 | 4, 1 | 5, 0 | 5, 1 | 6, 0 | 6, 1 | 7, 0 | 7, 1 => rfl
+  | _ + 8, _ => omega
+  | _, _ + 2 => omega
+
+private theorem swarMask_bit_false (i : Nat) (hi : i < 64) (hmod : ¬(i % 8 < 2)) :
+    (0x0303030303030303#64).getLsbD i = false := by
+  match i with
+  | 2 | 3 | 4 | 5 | 6 | 7
+  | 10 | 11 | 12 | 13 | 14 | 15
+  | 18 | 19 | 20 | 21 | 22 | 23
+  | 26 | 27 | 28 | 29 | 30 | 31
+  | 34 | 35 | 36 | 37 | 38 | 39
+  | 42 | 43 | 44 | 45 | 46 | 47
+  | 50 | 51 | 52 | 53 | 54 | 55
+  | 58 | 59 | 60 | 61 | 62 | 63 => rfl
+  | 0 | 1 | 8 | 9 | 16 | 17 | 24 | 25 | 32 | 33 | 40 | 41 | 48 | 49 | 56 | 57 => omega
+  | _ + 64 => omega
+
+private theorem mask3_bit_true (b : Nat) (hb : b < 2) : (3#64).getLsbD b = true := by
+  match b with
+  | 0 | 1 => rfl
+  | _ + 2 => omega
+
+private theorem mask3_bit_false (b : Nat) (hb : ¬(b < 2)) : (3#64).getLsbD b = false := by
+  change Nat.testBit 3 b = false
+  have hpow : 4 ≤ 2 ^ b := by
+    have : 2 ^ 2 ≤ 2 ^ b := Nat.pow_le_pow_right (by omega) (by omega)
+    omega
+  have hsh : 3 >>> b = 0 := by
+    rw [Nat.shiftRight_eq_div_pow]
+    exact Nat.div_eq_of_lt (by omega)
+  simp [Nat.testBit, hsh]
+
+/-- Theorem 14: 1-byte Hwm1ShardState SWAR vacuum skip soundness & completeness:
+    (w &&& 0x0303030303030303) == 0 iff all 8 byte lanes have 2-bit N3a trit == 0 (CLEAN_VACUUM). -/
+theorem hwm1_shard_state_swar_vacuum_iff (w : BitVec 64) :
+    (w &&& swarTritMask64 = 0#64) ↔
+    (swarLaneTrit w 0 = 0#64 ∧ swarLaneTrit w 1 = 0#64 ∧
+     swarLaneTrit w 2 = 0#64 ∧ swarLaneTrit w 3 = 0#64 ∧
+     swarLaneTrit w 4 = 0#64 ∧ swarLaneTrit w 5 = 0#64 ∧
+     swarLaneTrit w 6 = 0#64 ∧ swarLaneTrit w 7 = 0#64) := by
+  unfold swarTritMask64
+  constructor
+  · intro h
+    have hlane : ∀ k, k < 8 → swarLaneTrit w k = 0#64 := by
+      intro k hk
+      unfold swarLaneTrit
+      apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_zero]
+      by_cases hlt : i < 2
+      · have hbit := congrArg (fun x => x.getLsbD (k * 8 + i)) h
+        simp only [BitVec.getLsbD_and, BitVec.getLsbD_zero] at hbit
+        rw [swarMask_bit_true k i hk hlt, Bool.and_true] at hbit
+        rw [hbit, Bool.false_and]
+      · rw [mask3_bit_false i hlt, Bool.and_false]
+    exact ⟨hlane 0 (by omega), hlane 1 (by omega), hlane 2 (by omega), hlane 3 (by omega),
+           hlane 4 (by omega), hlane 5 (by omega), hlane 6 (by omega), hlane 7 (by omega)⟩
+  · rintro ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_zero]
+    by_cases hmod : i % 8 < 2
+    · have hdecomp : i = (i / 8) * 8 + (i % 8) := by omega
+      have hlane : ∀ k, swarLaneTrit w k = 0#64 → w.getLsbD (k * 8 + i % 8) = false := by
+        intro k hk
+        unfold swarLaneTrit at hk
+        have hbit := congrArg (fun x => x.getLsbD (i % 8)) hk
+        simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_zero] at hbit
+        rw [mask3_bit_true (i % 8) hmod, Bool.and_true] at hbit
+        exact hbit
+      have hw : w.getLsbD i = false := by
+        rw [hdecomp]
+        match hd : i / 8 with
+        | 0 => exact hlane 0 h0
+        | 1 => exact hlane 1 h1
+        | 2 => exact hlane 2 h2
+        | 3 => exact hlane 3 h3
+        | 4 => exact hlane 4 h4
+        | 5 => exact hlane 5 h5
+        | 6 => exact hlane 6 h6
+        | 7 => exact hlane 7 h7
+        | _ + 8 => omega
+      rw [hw, Bool.false_and]
+    · rw [swarMask_bit_false i hi hmod, Bool.and_false]
+
 #print axioms seal256_xor_comm
 #print axioms seal256_xor_assoc
 #print axioms seal256_xor_self
@@ -217,5 +330,7 @@ theorem obstruction_thm1_log_volume_conservation (logM deltaH : Nat) (h : deltaH
 #print axioms gf256_fermat_inv_verified
 #print axioms hutter_mdl_2x_rejects_dummy
 #print axioms obstruction_thm1_log_volume_conservation
+#print axioms hwm1_shard_state_pack_roundtrip
+#print axioms hwm1_shard_state_swar_vacuum_iff
 
 end Pseal
