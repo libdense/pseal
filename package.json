@@ -1,0 +1,36 @@
+{
+  "name": "@libdense/pseal",
+  "version": "1.0.0",
+  "description": "Pure-Softspace constant-time O(changed) cryptographic incremental sealer & zero-LUT Golay/RS self-healing erasure capsule",
+  "type": "module",
+  "license": "Apache-2.0",
+  "bin": {
+    "pseal": "./bin/pseal.mjs"
+  },
+  "files": [
+    "bin/pseal.mjs",
+    "wasm/pseal.wasm",
+    "include/pseal_abi.h",
+    "src/pseal_core.c",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "softspace",
+    "constant-time",
+    "incremental-hash",
+    "xor-homomorphic",
+    "reed-solomon",
+    "golay",
+    "bit-rot",
+    "wasm",
+    "cuda"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/libdense/pseal.git"
+  }
+}
