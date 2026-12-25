@@ -333,4 +333,64 @@ theorem hwm1_shard_state_swar_vacuum_iff (w : BitVec 64) :
 #print axioms hwm1_shard_state_pack_roundtrip
 #print axioms hwm1_shard_state_swar_vacuum_iff
 
+/-! ### Glean 0.8.1 Closed-World Reversible Law Bijection & Involution Theorems -/
+
+private theorem u32_xor_self_cancel (a b : UInt32) : (a ^^^ b) ^^^ b = a := by
+  cases a with | ofBitVec av =>
+  cases b with | ofBitVec bv =>
+  exact congrArg UInt32.ofBitVec (show (av ^^^ bv) ^^^ bv = av by
+    rw [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero])
+
+private theorem u64_sub_add_cancel (a b : UInt64) : (a - b) + b = a := by
+  cases a with | ofBitVec av =>
+  cases b with | ofBitVec bv =>
+  exact congrArg UInt64.ofBitVec (show (av - bv) + bv = av by
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_add, BitVec.toNat_sub]
+    have ha := av.isLt
+    have hb := bv.isLt
+    omega)
+
+private theorem u64_add_sub_cancel (a b : UInt64) : (a + b) - b = a := by
+  cases a with | ofBitVec av =>
+  cases b with | ofBitVec bv =>
+  exact congrArg UInt64.ofBitVec (show (av + bv) - bv = av by
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_sub, BitVec.toNat_add]
+    have ha := av.isLt
+    have hb := bv.isLt
+    omega)
+
+/-- Theorem 15: `pseal_imp9_apply_delta` followed by `pseal_imp9_apply_delta_back`
+    is the exact identity on `(root : Seal256, totalBytes : UInt64)`. -/
+theorem glean_imp9_apply_delta_roundtrip
+    (root delta : Seal256) (tbytes oldLen newLen : UInt64) :
+    (Seal256.xor (Seal256.xor root delta) delta,
+     (((tbytes - oldLen) + newLen) - newLen) + oldLen) = (root, tbytes) := by
+  rw [n5_involutory_rewind, u64_add_sub_cancel, u64_sub_add_cancel]
+
+/-- Theorem 16: `pseal_n5_xor_step` followed by `pseal_n5_xor_step_back` is an involution. -/
+theorem glean_n5_xor_step_involution (cell delta : UInt32) :
+    (cell ^^^ (delta &&& 255)) ^^^ (delta &&& 255) = cell :=
+  u32_xor_self_cancel cell (delta &&& 255)
+
+/-- Theorem 17: `pseal_passh_carrier_inv` (XOR `0x00010001` across all 4 lanes) is an involution. -/
+theorem glean_passh_carrier_inv_involution (l0 l1 l2 l3 : UInt32) :
+    ((l0 ^^^ 65537) ^^^ 65537, (l1 ^^^ 65537) ^^^ 65537,
+     (l2 ^^^ 65537) ^^^ 65537, (l3 ^^^ 65537) ^^^ 65537) = (l0, l1, l2, l3) := by
+  simp [u32_xor_self_cancel]
+
+/-- Theorem 18: Golay [24,12,8] Feistel parity map (`g_lo ^= f(g_hi)`) and
+    heal map (`g_hi ^= e_hi & 0xFFF, g_lo ^= e_lo & 0xFFF`) are exact involutions. -/
+theorem glean_golay_feistel_and_heal_involution
+    (f : UInt32 -> UInt32) (hi lo errHi errLo : UInt32) :
+    ((hi ^^^ (errHi &&& 4095)) ^^^ (errHi &&& 4095),
+     (((lo ^^^ f hi) ^^^ f hi) ^^^ (errLo &&& 4095)) ^^^ (errLo &&& 4095)) = (hi, lo) := by
+  simp [u32_xor_self_cancel]
+
+#print axioms glean_imp9_apply_delta_roundtrip
+#print axioms glean_n5_xor_step_involution
+#print axioms glean_passh_carrier_inv_involution
+#print axioms glean_golay_feistel_and_heal_involution
+
 end Pseal

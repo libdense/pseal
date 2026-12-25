@@ -121,8 +121,20 @@ PSEAL_CORE_API uint32_t pseal_cavity_update_block(PsealCavity16K *cav, uint64_t 
     pseal_store_le64(um + 32u, delta.lane[3]);
     u->mac32 = (uint32_t)(pseal_hwm1_mac64(um, 40u, cav->key[0], cav->key[1]) & 0xFFFFFFFFu);
 
-    cav->root_seal = pseal_seal256_xor(cav->root_seal, delta);
-    cav->total_bytes = (cav->total_bytes - (uint64_t)old_len) + (uint64_t)new_len;
+    pseal_sip_imp9 dw;
+    dw.r0[0] = cav->root_seal.lane[0];
+    dw.r1[0] = cav->root_seal.lane[1];
+    dw.r2[0] = cav->root_seal.lane[2];
+    dw.r3[0] = cav->root_seal.lane[3];
+    dw.tbytes[0] = cav->total_bytes;
+    pseal_imp9_apply_delta(&dw, (int64_t)delta.lane[0], (int64_t)delta.lane[1],
+                           (int64_t)delta.lane[2], (int64_t)delta.lane[3],
+                           (int64_t)old_len, (int64_t)new_len);
+    cav->root_seal.lane[0] = dw.r0[0];
+    cav->root_seal.lane[1] = dw.r1[0];
+    cav->root_seal.lane[2] = dw.r2[0];
+    cav->root_seal.lane[3] = dw.r3[0];
+    cav->total_bytes = dw.tbytes[0];
     cav->undo_count += 1u;
     cav->resealed_count += 1u;
     cav->epoch += 1ULL;
@@ -159,8 +171,20 @@ PSEAL_CORE_API uint32_t pseal_cavity_rewind(PsealCavity16K *cav, uint32_t steps)
             break;
         }
         cav->undo_count -= 1u;
-        cav->root_seal = pseal_seal256_xor(cav->root_seal, u->xor_delta);
-        cav->total_bytes = (cav->total_bytes - (uint64_t)u->new_block_len) + (uint64_t)u->prev_block_len;
+        pseal_sip_imp9 dw;
+        dw.r0[0] = cav->root_seal.lane[0];
+        dw.r1[0] = cav->root_seal.lane[1];
+        dw.r2[0] = cav->root_seal.lane[2];
+        dw.r3[0] = cav->root_seal.lane[3];
+        dw.tbytes[0] = cav->total_bytes;
+        pseal_imp9_apply_delta_back(&dw, (int64_t)u->xor_delta.lane[0], (int64_t)u->xor_delta.lane[1],
+                                    (int64_t)u->xor_delta.lane[2], (int64_t)u->xor_delta.lane[3],
+                                    (int64_t)u->prev_block_len, (int64_t)u->new_block_len);
+        cav->root_seal.lane[0] = dw.r0[0];
+        cav->root_seal.lane[1] = dw.r1[0];
+        cav->root_seal.lane[2] = dw.r2[0];
+        cav->root_seal.lane[3] = dw.r3[0];
+        cav->total_bytes = dw.tbytes[0];
         uint8_t restored_st = (uint8_t)(u->prev_state & 0xFFu);
         pseal_n3a_set_state(cav, u->shard_id, restored_st);
         uint32_t pslot = u->shard_id & (PSEAL_PARTICLE_CAP - 1u);
@@ -917,15 +941,50 @@ static int pseal_cli_verify(void) {
     uint32_t dirty = 0u, skipped = 0u;
     pseal_cavity_scan_dirty_ctz64(&g_pseal_cav, &dirty, &skipped);
 
+    /* Zero-alloc glean 0.8.1 closed-law forward/back roundtrip check (9 laws) */
+    uint32_t glean_ok = 1u;
+    {
+        pseal_sip_imp9 sw;
+        sw.v0[0] = 0x736F6D6570736575ULL; sw.v1[0] = 0x646F72616E646F6DULL;
+        sw.v2[0] = 0x6C7967656E657261ULL; sw.v3[0] = 0x7465646279746573ULL;
+        sw.r0[0] = 0x1122334455667788ULL; sw.r1[0] = 0x99AABBCCDDEEFF00ULL;
+        sw.r2[0] = 0x0F1E2D3C4B5A6978ULL; sw.r3[0] = 0x8796A5B4C3D2E1F0ULL;
+        sw.tbytes[0] = 4096ULL;
+        sw.lane[0] = 0x10203040u; sw.lane[1] = 0x50607080u;
+        sw.lane[2] = 0x90A0B0C0u; sw.lane[3] = 0xD0E0F001u;
+        sw.n5_cell[0] = 0xA5u;
+        pseal_sip_imp9 sw0 = sw;
+        pseal_sipround_law(&sw); pseal_sipround_law_back(&sw);
+        pseal_sip_absorb_word(&sw, (int64_t)0xCAFEBABE12345678ULL);
+        pseal_sip_absorb_word_back(&sw, (int64_t)0xCAFEBABE12345678ULL);
+        pseal_imp9_apply_delta(&sw, (int64_t)0x123456789ABCDEF0ULL, (int64_t)0x0FEDCBA987654321ULL,
+                               (int64_t)0x55AA55AA55AA55AAULL, (int64_t)0xAA55AA55AA55AA55ULL, 64, 37);
+        pseal_imp9_apply_delta_back(&sw, (int64_t)0x123456789ABCDEF0ULL, (int64_t)0x0FEDCBA987654321ULL,
+                                    (int64_t)0x55AA55AA55AA55AAULL, (int64_t)0xAA55AA55AA55AA55ULL, 64, 37);
+        pseal_n5_xor_step(&sw, 0x5Du); pseal_n5_xor_step_back(&sw, 0x5Du);
+        pseal_passh_carrier_inv(&sw); pseal_passh_carrier_inv_back(&sw);
+        if (memcmp(&sw, &sw0, sizeof(sw)) != 0) glean_ok = 0u;
+
+        pseal_ecc_heal ew;
+        ew.g_hi[0] = 0xA5Cu; ew.g_lo[0] = 0x3C9u;
+        ew.rs_r0[0] = 0x12u; ew.rs_r1[0] = 0x34u; ew.rs_r2[0] = 0x56u; ew.rs_r3[0] = 0x78u;
+        pseal_ecc_heal ew0 = ew;
+        pseal_golay_feistel_b(&ew); pseal_golay_feistel_b_back(&ew);
+        pseal_golay_feistel_bt(&ew); pseal_golay_feistel_bt_back(&ew);
+        pseal_golay_apply_heal(&ew, 0x105, 0x802); pseal_golay_apply_heal_back(&ew, 0x105, 0x802);
+        pseal_rs16_lfsr_step(&ew, 0xE7); pseal_rs16_lfsr_step_back(&ew, 0xE7);
+        if (memcmp(&ew, &ew0, sizeof(ew)) != 0) glean_ok = 0u;
+    }
+
     uint64_t wb1 = pseal_read_proc_write_bytes();
     uint64_t disk_delta = 0ULL;
     if (wb1 >= wb0) disk_delta = wb1 - wb0;
 
     int ok = (dig != 0u) && (passh_ok == 1u) && (passh_catch == 128u) &&
              (hwm_catch == 256u) && (mdl_dummy_rej == 64u) &&
-             ((dirty + skipped) == PSEAL_MAX_SHARDS) && (disk_delta == 0ULL);
-    printf("parity_digest=0x%08x passh_tamper=%u/128 hwm1_tamper=%u/256 mdl_dummy_rej=%u/64 n3a_dirty=%u n3a_skipped=%u hot_disk_write_bytes_delta=%llu status=%s\n",
-           dig, passh_catch, hwm_catch, mdl_dummy_rej, dirty, skipped,
+             ((dirty + skipped) == PSEAL_MAX_SHARDS) && (glean_ok == 1u) && (disk_delta == 0ULL);
+    printf("parity_digest=0x%08x passh_tamper=%u/128 hwm1_tamper=%u/256 mdl_dummy_rej=%u/64 n3a_dirty=%u n3a_skipped=%u glean_laws_ok=%u hot_disk_write_bytes_delta=%llu status=%s\n",
+           dig, passh_catch, hwm_catch, mdl_dummy_rej, dirty, skipped, glean_ok,
            (unsigned long long)disk_delta, ok ? "PASS" : "FAIL");
     if (ok) return 0;
     return 1;

@@ -34,6 +34,14 @@
 #define PSEAL_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
 #endif
 
+/* Glean 0.8.1 closed-world constant-time reversible law kernels (0-import WASM32) */
+#undef GLEAN_CHECK
+#if defined(__wasm__)
+#undef GLEAN_TRUE
+#endif
+#include "pseal_sip_imp9.inc"
+#include "pseal_ecc_heal.inc"
+
 /* Protocol constants & bidirectional Highwayman HWM1 tags */
 #define PSEAL_MAGIC_HWM1          0x314D5748u /* "HWM1" LE */
 #define PSEAL_KIND_REQ            0x30535050u /* "PPS0" LE */
@@ -294,10 +302,24 @@ PSEAL_HD uint32_t pseal_load_le32(const uint8_t *p) {
  * ============================================================================ */
 
 PSEAL_HD_HEAVY void pseal_sipround(uint64_t *v0, uint64_t *v1, uint64_t *v2, uint64_t *v3) {
-    *v0 += *v1; *v1 = pseal_rotl64(*v1, 13u); *v1 ^= *v0; *v0 = pseal_rotl64(*v0, 32u);
-    *v2 += *v3; *v3 = pseal_rotl64(*v3, 16u); *v3 ^= *v2;
-    *v0 += *v3; *v3 = pseal_rotl64(*v3, 21u); *v3 ^= *v0;
-    *v2 += *v1; *v1 = pseal_rotl64(*v1, 17u); *v1 ^= *v2; *v2 = pseal_rotl64(*v2, 32u);
+    pseal_sip_imp9 w;
+    w.v0[0] = *v0; w.v1[0] = *v1; w.v2[0] = *v2; w.v3[0] = *v3;
+    pseal_sipround_law(&w);
+    *v0 = w.v0[0]; *v1 = w.v1[0]; *v2 = w.v2[0]; *v3 = w.v3[0];
+}
+
+PSEAL_HD_HEAVY void pseal_sip_absorb(uint64_t *v0, uint64_t *v1, uint64_t *v2, uint64_t *v3, uint64_t m) {
+#if defined(__wasm__)
+    *v3 ^= m;
+    pseal_sipround(v0, v1, v2, v3);
+    pseal_sipround(v0, v1, v2, v3);
+    *v0 ^= m;
+#else
+    pseal_sip_imp9 w;
+    w.v0[0] = *v0; w.v1[0] = *v1; w.v2[0] = *v2; w.v3[0] = *v3;
+    pseal_sip_absorb_word(&w, (int64_t)m);
+    *v0 = w.v0[0]; *v1 = w.v1[0]; *v2 = w.v2[0]; *v3 = w.v3[0];
+#endif
 }
 
 /* Tail-safe constant-time SipARX-64 MAC (used for HWM1 frames and Pass-H tags) */
@@ -309,20 +331,14 @@ PSEAL_HD_HEAVY uint64_t pseal_hwm1_mac64(const uint8_t *buf, size_t nbytes, uint
     size_t off = 0u;
     for (; off + 8u <= nbytes; off += 8u) {
         uint64_t m = pseal_load_le64(buf + off);
-        v3 ^= m;
-        pseal_sipround(&v0, &v1, &v2, &v3);
-        pseal_sipround(&v0, &v1, &v2, &v3);
-        v0 ^= m;
+        pseal_sip_absorb(&v0, &v1, &v2, &v3, m);
     }
     if (off < nbytes) {
         uint64_t tail = ((uint64_t)nbytes & 0xFFULL) << 56u;
         for (size_t b = 0u; off + b < nbytes; ++b) {
             tail |= ((uint64_t)buf[off + b]) << (b * 8u);
         }
-        v3 ^= tail;
-        pseal_sipround(&v0, &v1, &v2, &v3);
-        pseal_sipround(&v0, &v1, &v2, &v3);
-        v0 ^= tail;
+        pseal_sip_absorb(&v0, &v1, &v2, &v3, tail);
     }
     v2 ^= 0xFFULL ^ (uint64_t)nbytes;
     for (uint32_t r = 0u; r < 4u; ++r) {
@@ -357,10 +373,7 @@ PSEAL_HD_HEAVY PsealSeal256 pseal_imp9_tag_block64(const uint8_t *blk, uint32_t 
         uint64_t any_m64  = (uint64_t)any_m32  | ((uint64_t)any_m32  << 32u);
         uint64_t wmask    = full_blk_m64 | full_m64 | (any_m64 & part_m64);
         uint64_t lane     = pseal_load_le64(blk + base) & wmask;
-        v3 ^= lane;
-        pseal_sipround(&v0, &v1, &v2, &v3);
-        pseal_sipround(&v0, &v1, &v2, &v3);
-        v0 ^= lane;
+        pseal_sip_absorb(&v0, &v1, &v2, &v3, lane);
     }
 
     v2 ^= 0xEEULL ^ ((uint64_t)blk_len * 0x517CC1B727220A95ULL);
@@ -560,21 +573,19 @@ PSEAL_HD_HEAVY uint8_t pseal_gf256_pow(uint8_t base, uint32_t exp) {
 }
 
 PSEAL_HD_HEAVY void pseal_rs16_encode(const uint8_t data12[12], uint8_t out16[16]) {
-    uint8_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
+    pseal_ecc_heal w;
+    w.g_hi[0] = 0u; w.g_lo[0] = 0u;
+    w.rs_r0[0] = 0u; w.rs_r1[0] = 0u; w.rs_r2[0] = 0u; w.rs_r3[0] = 0u;
     PSEAL_UNROLL
     for (uint32_t i = 0u; i < 12u; ++i) {
         uint8_t b = data12[i];
         out16[i] = b;
-        uint8_t fb = (uint8_t)(b ^ r3);
-        r3 = (uint8_t)(r2 ^ pseal_gf256_mul(fb, PSEAL_RS_G3));
-        r2 = (uint8_t)(r1 ^ pseal_gf256_mul(fb, PSEAL_RS_G2));
-        r1 = (uint8_t)(r0 ^ pseal_gf256_mul(fb, PSEAL_RS_G1));
-        r0 = pseal_gf256_mul(fb, PSEAL_RS_G0);
+        pseal_rs16_lfsr_step(&w, (int64_t)b);
     }
-    out16[12] = r3;
-    out16[13] = r2;
-    out16[14] = r1;
-    out16[15] = r0;
+    out16[12] = (uint8_t)(w.rs_r3[0] & 0xFFu);
+    out16[13] = (uint8_t)(w.rs_r2[0] & 0xFFu);
+    out16[14] = (uint8_t)(w.rs_r1[0] & 0xFFu);
+    out16[15] = (uint8_t)(w.rs_r0[0] & 0xFFu);
 }
 
 PSEAL_HD_HEAVY void pseal_rs16_syndromes(const uint8_t cw[16], uint8_t syn[4]) {
@@ -779,21 +790,19 @@ PSEAL_HD uint32_t pseal_golay_row_bt(uint32_t r) {
 }
 
 PSEAL_HD_HEAVY uint32_t pseal_golay_mul_b(uint32_t v12) {
-    uint32_t out = 0u;
-    for (uint32_t i = 0u; i < 12u; ++i) {
-        uint32_t bit_m = 0u - ((v12 >> i) & 1u);
-        out ^= (pseal_golay_row_b(i) & bit_m);
-    }
-    return out & 0xFFFu;
+    pseal_ecc_heal w;
+    w.g_hi[0] = v12 & 0xFFFu;
+    w.g_lo[0] = 0u;
+    pseal_golay_feistel_b(&w);
+    return w.g_lo[0] & 0xFFFu;
 }
 
 PSEAL_HD_HEAVY uint32_t pseal_golay_mul_bt(uint32_t v12) {
-    uint32_t out = 0u;
-    for (uint32_t i = 0u; i < 12u; ++i) {
-        uint32_t bit_m = 0u - ((v12 >> i) & 1u);
-        out ^= (pseal_golay_row_bt(i) & bit_m);
-    }
-    return out & 0xFFFu;
+    pseal_ecc_heal w;
+    w.g_hi[0] = 0u;
+    w.g_lo[0] = v12 & 0xFFFu;
+    pseal_golay_feistel_bt(&w);
+    return w.g_hi[0] & 0xFFFu;
 }
 
 PSEAL_HD uint32_t pseal_golay24_encode(uint32_t data12) {
@@ -854,9 +863,11 @@ PSEAL_HD_HEAVY uint32_t pseal_golay24_decode(uint32_t cw24, uint32_t *out_cw24, 
     }
 
     uint32_t f_m = 0u - found;
-    uint32_t healed_hi = hi ^ (err_hi & f_m);
-    uint32_t healed_lo = lo ^ (err_lo & f_m);
-    uint32_t healed_cw = (healed_hi << 12u) | healed_lo;
+    pseal_ecc_heal hw;
+    hw.g_hi[0] = hi;
+    hw.g_lo[0] = lo;
+    pseal_golay_apply_heal(&hw, (int64_t)(err_hi & f_m), (int64_t)(err_lo & f_m));
+    uint32_t healed_cw = ((hw.g_hi[0] & 0xFFFu) << 12u) | (hw.g_lo[0] & 0xFFFu);
     uint32_t wt_err = pseal_ct_popcnt32(err_hi & f_m) + pseal_ct_popcnt32(err_lo & f_m);
 
     if (out_cw24) *out_cw24 = pseal_ct_select_u32(f_m, healed_cw, cw24 & 0xFFFFFFu);

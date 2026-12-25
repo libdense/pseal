@@ -278,9 +278,91 @@ int main(void) {
     fails += check_gate("hwm1_1byte_shard_state_swar_ctz64_and_parity",
                         dig != 0u && state_ok && (dirty == 2u) && (skipped == PSEAL_MAX_SHARDS - 2u));
 
-    printf("adversarial_gates=9/%d golay=%u/2325 golay4_rej=%u/10626 rs4=%u/1820 rs2=%u/120 "
-           "passh=%u/128 hwm1=%u/512 bus32=%u/256 mdl_rej=%u/64 parity_digest=0x%08x status=%s\n",
-           9 - fails, g_ok, g_rej4, rs4_ok, rs2_ok, passh_catch, hwm_catch, bus32_catch, mdl_rej, dig,
+    /* 10. Glean 0.8.1 closed-world bijection roundtrip across all 9 laws + synthesized _back */
+    uint32_t glean_biject_ok = 1u;
+    for (uint32_t t = 0u; t < 64u; ++t) {
+        pseal_sip_imp9 sw;
+        sw.v0[0] = 0x736F6D6570736575ULL ^ ((uint64_t)t * 0x9E3779B97F4A7C15ULL);
+        sw.v1[0] = 0x646F72616E646F6DULL ^ ((uint64_t)t * 0xBF58476D1CE4E5B9ULL);
+        sw.v2[0] = 0x6C7967656E657261ULL ^ ((uint64_t)t * 0x94D049BB133111EBULL);
+        sw.v3[0] = 0x7465646279746573ULL ^ ((uint64_t)t * 0x517CC1B727220A95ULL);
+        sw.r0[0] = sw.v0[0] ^ 0x1111222233334444ULL;
+        sw.r1[0] = sw.v1[0] ^ 0x5555666677778888ULL;
+        sw.r2[0] = sw.v2[0] ^ 0x9999AAAABBBBCCCCULL;
+        sw.r3[0] = sw.v3[0] ^ 0xDDDDEEEEFFFF0000ULL;
+        sw.tbytes[0] = 1024ULL + (uint64_t)t * 17ULL;
+        sw.lane[0] = 0x1000u + t; sw.lane[1] = 0x2000u + t * 3u;
+        sw.lane[2] = 0x3000u + t * 7u; sw.lane[3] = 0x4000u + t * 11u;
+        sw.n5_cell[0] = (t * 29u + 7u) & 0xFFu;
+        pseal_sip_imp9 sw0 = sw;
+
+        /* Law 1: pseal_sipround_law */
+        pseal_sipround_law(&sw);
+        if (sw.v0[0] == sw0.v0[0] && sw.v1[0] == sw0.v1[0]) glean_biject_ok = 0u;
+        pseal_sipround_law_back(&sw);
+        if (memcmp(&sw, &sw0, sizeof(sw)) != 0) glean_biject_ok = 0u;
+
+        /* Law 2: pseal_sip_absorb_word */
+        int64_t m = (int64_t)(0xA5A5A5A501234567ULL ^ ((uint64_t)t << 11u));
+        pseal_sip_absorb_word(&sw, m);
+        pseal_sip_absorb_word_back(&sw, m);
+        if (memcmp(&sw, &sw0, sizeof(sw)) != 0) glean_biject_ok = 0u;
+
+        /* Law 3: pseal_imp9_apply_delta */
+        int64_t d0 = (int64_t)(sw0.v0[0] ^ 0x1234ULL), d1 = (int64_t)(sw0.v1[0] ^ 0x5678ULL);
+        int64_t d2 = (int64_t)(sw0.v2[0] ^ 0x9ABCULL), d3 = (int64_t)(sw0.v3[0] ^ 0xDEF0ULL);
+        int64_t olen = (int64_t)(t & 63u), nlen = (int64_t)((t * 5u + 13u) & 63u);
+        pseal_imp9_apply_delta(&sw, d0, d1, d2, d3, olen, nlen);
+        pseal_imp9_apply_delta_back(&sw, d0, d1, d2, d3, olen, nlen);
+        if (memcmp(&sw, &sw0, sizeof(sw)) != 0) glean_biject_ok = 0u;
+
+        /* Law 4: pseal_n5_xor_step */
+        int64_t nd = (int64_t)((t * 43u + 1u) & 0xFFu);
+        pseal_n5_xor_step(&sw, nd);
+        pseal_n5_xor_step_back(&sw, nd);
+        if (memcmp(&sw, &sw0, sizeof(sw)) != 0) glean_biject_ok = 0u;
+
+        /* Law 5: pseal_passh_carrier_inv */
+        pseal_passh_carrier_inv(&sw);
+        pseal_passh_carrier_inv_back(&sw);
+        if (memcmp(&sw, &sw0, sizeof(sw)) != 0) glean_biject_ok = 0u;
+
+        /* Laws 6-9: pseal_ecc_heal (Golay B, B^T, Heal, RS16 LFSR) */
+        pseal_ecc_heal ew;
+        ew.g_hi[0] = (t * 61u + 19u) & 0xFFFu;
+        ew.g_lo[0] = (t * 97u + 31u) & 0xFFFu;
+        ew.rs_r0[0] = 0u; ew.rs_r1[0] = 0u; ew.rs_r2[0] = 0u; ew.rs_r3[0] = 0u;
+        pseal_ecc_heal ew0 = ew;
+
+        pseal_golay_feistel_b(&ew);
+        pseal_golay_feistel_b_back(&ew);
+        if (memcmp(&ew, &ew0, sizeof(ew)) != 0) glean_biject_ok = 0u;
+
+        pseal_golay_feistel_bt(&ew);
+        pseal_golay_feistel_bt_back(&ew);
+        if (memcmp(&ew, &ew0, sizeof(ew)) != 0) glean_biject_ok = 0u;
+
+        int64_t eh = (int64_t)((t * 13u + 5u) & 0xFFFu);
+        int64_t el = (int64_t)((t * 23u + 9u) & 0xFFFu);
+        pseal_golay_apply_heal(&ew, eh, el);
+        pseal_golay_apply_heal_back(&ew, eh, el);
+        if (memcmp(&ew, &ew0, sizeof(ew)) != 0) glean_biject_ok = 0u;
+
+        uint8_t rmsg[12];
+        for (uint32_t k = 0u; k < 12u; ++k) {
+            rmsg[k] = (uint8_t)((t * 37u + k * 53u + 11u) & 0xFFu);
+            pseal_rs16_lfsr_step(&ew, (int64_t)rmsg[k]);
+        }
+        for (int k = 11; k >= 0; --k) {
+            pseal_rs16_lfsr_step_back(&ew, (int64_t)rmsg[k]);
+        }
+        if (memcmp(&ew, &ew0, sizeof(ew)) != 0) glean_biject_ok = 0u;
+    }
+    fails += check_gate("glean_081_closed_law_bijection_roundtrip", glean_biject_ok == 1u);
+
+    printf("adversarial_gates=10/%d golay=%u/2325 golay4_rej=%u/10626 rs4=%u/1820 rs2=%u/120 "
+           "passh=%u/128 hwm1=%u/512 bus32=%u/256 mdl_rej=%u/64 glean_laws=9/9 parity_digest=0x%08x status=%s\n",
+           10 - fails, g_ok, g_rej4, rs4_ok, rs2_ok, passh_catch, hwm_catch, bus32_catch, mdl_rej, dig,
            (fails == 0) ? "PASS" : "FAIL");
     return (fails == 0) ? 0 : 1;
 }

@@ -566,20 +566,24 @@ __global__ PSEAL_LB_256 void k_pseal_n5_roundtrip_fused(void) {
     s_slab[lid] = orig;
     __syncthreads();
 
+    pseal_sip_imp9 nw;
+    nw.n5_cell[0] = (uint32_t)orig;
     #pragma unroll 1
     for (uint32_t f = 0u; f < PSEAL_GPU_N5_FRAMES; ++f) {
         uint8_t neigh = s_slab[(lid + 1u) & 255u];
         __syncthreads();
         uint8_t delta = (uint8_t)((neigh ^ (uint8_t)(f + 1u) ^ st_b) | 1u);
         s_wal[f][lid] = delta;
-        s_slab[lid] ^= delta;
+        pseal_n5_xor_step(&nw, (int64_t)delta);
+        s_slab[lid] = (uint8_t)(nw.n5_cell[0] & 0xFFu);
         __syncthreads();
     }
     g_d_n5_wal[gid] = s_wal[PSEAL_GPU_N5_FRAMES - 1u][lid];
 
     #pragma unroll 1
     for (int f = (int)PSEAL_GPU_N5_FRAMES - 1; f >= 0; --f) {
-        s_slab[lid] ^= s_wal[f][lid];
+        pseal_n5_xor_step_back(&nw, (int64_t)s_wal[f][lid]);
+        s_slab[lid] = (uint8_t)(nw.n5_cell[0] & 0xFFu);
         __syncthreads();
     }
 
@@ -653,8 +657,19 @@ __global__ PSEAL_LB_128 void k_pseal_parity_step1(void) {
         }
     }
     PsealSeal256 delta7 = s_inc_root;
-    s_inc_root = pseal_seal256_xor(s_before_upd, delta7);
-    PsealSeal256 rew_root = pseal_seal256_xor(s_inc_root, delta7);
+    pseal_sip_imp9 pw;
+    pw.r0[0] = s_before_upd.lane[0]; pw.r1[0] = s_before_upd.lane[1];
+    pw.r2[0] = s_before_upd.lane[2]; pw.r3[0] = s_before_upd.lane[3];
+    pw.tbytes[0] = 1024ULL;
+    pseal_imp9_apply_delta(&pw, (int64_t)delta7.lane[0], (int64_t)delta7.lane[1],
+                           (int64_t)delta7.lane[2], (int64_t)delta7.lane[3], 64, 64);
+    s_inc_root.lane[0] = pw.r0[0]; s_inc_root.lane[1] = pw.r1[0];
+    s_inc_root.lane[2] = pw.r2[0]; s_inc_root.lane[3] = pw.r3[0];
+    pseal_imp9_apply_delta_back(&pw, (int64_t)delta7.lane[0], (int64_t)delta7.lane[1],
+                                (int64_t)delta7.lane[2], (int64_t)delta7.lane[3], 64, 64);
+    PsealSeal256 rew_root;
+    rew_root.lane[0] = pw.r0[0]; rew_root.lane[1] = pw.r1[0];
+    rew_root.lane[2] = pw.r2[0]; rew_root.lane[3] = pw.r3[0];
     uint32_t inc_eq = pseal_seal256_ct_eq(s_inc_root, s_full_root);
     uint32_t rew_eq = pseal_seal256_ct_eq(rew_root, s_before_upd);
 

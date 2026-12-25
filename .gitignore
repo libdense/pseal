@@ -10,3 +10,6 @@ bin/pseal_gpu_sm75.cubin
 *.cubin
 __pycache__/
 *.pyc
+
+build/
+bin/*_glean_true

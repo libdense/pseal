@@ -186,7 +186,7 @@ def main() -> int:
         try:
             rc_s, _, err_s = _run(
                 [gcc_bin, "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
-                 "-DPSEAL_NATIVE_MAIN", "-Wstack-usage=4096", "-Iinclude", "src/pseal_core.c", "-o", str(stk_out)],
+                 "-DPSEAL_NATIVE_MAIN", "-Wstack-usage=4096", "-Iinclude", "-Ibuild", "src/pseal_core.c", "-o", str(stk_out)],
                 repo,
             )
             rec("cpu_stack_le_4096", rc_s == 0, {"rc": rc_s, "stderr": err_s.strip()[:200]})
@@ -213,10 +213,60 @@ def main() -> int:
             for ax in (a.strip() for a in m.group(1).split(",") if a.strip()):
                 if ax not in allowed:
                     bad_ax.append(ax)
-        rec("lean_4371_pure_kernel", rc == 0 and ax_cnt >= 14 and len(bad_ax) == 0,
+        rec("lean_4371_pure_kernel", rc == 0 and ax_cnt >= 18 and len(bad_ax) == 0,
             {"rc": rc, "axiom_checks": ax_cnt, "bad_axioms": bad_ax, "stderr": err[:200]})
     else:
         rec("lean_4371_pure_kernel", False, {"error": "lean_missing"})
+
+    # 9. Glean 0.8.1 closed-world receipts + strict-CT / zero-LUT oracle audit
+    seal_specs = [
+        ("receipts/seal_pseal_sip_imp9.json", "pseal_sip_imp9", 5),
+        ("receipts/seal_pseal_ecc_heal.json", "pseal_ecc_heal", 4),
+    ]
+    seals_ok = True
+    seal_details: dict[str, Any] = {}
+    for rel_s, exp_world, exp_laws in seal_specs:
+        sp = repo / rel_s
+        if not sp.is_file():
+            seals_ok = False
+            seal_details[rel_s] = {"error": "missing"}
+            continue
+        data = json.loads(sp.read_text())
+        s_ok = (
+            data.get("glean") == "0.8.1"
+            and data.get("world") == exp_world
+            and data.get("closed") is True
+            and data.get("cuda_occ") is True
+            and data.get("foreign") == []
+            and len(data.get("laws", [])) == exp_laws
+        )
+        if not s_ok:
+            seals_ok = False
+        seal_details[rel_s] = {
+            "glean": data.get("glean"),
+            "world": data.get("world"),
+            "closed": data.get("closed"),
+            "cuda_occ": data.get("cuda_occ"),
+            "foreign": data.get("foreign"),
+            "law_count": len(data.get("laws", [])),
+        }
+    inc_paths = [repo / "build" / "pseal_sip_imp9.inc", repo / "build" / "pseal_ecc_heal.inc"]
+    oracle_path = Path("/home/meganerd/colony-workflows/sovereign-harness/sovereign_harness/softspace_oracle_v7.py")
+    oracle_ok = all(p.is_file() for p in inc_paths)
+    oracle_detail: dict[str, Any] = {"incs_present": oracle_ok}
+    if oracle_ok and oracle_path.is_file():
+        rc_o, out_o, err_o = _run(
+            [sys.executable, "-B", "-O", str(oracle_path), "audit", "--strict-ct", "--strict-zero-lut",
+             str(inc_paths[0]), str(inc_paths[1])],
+            repo,
+        )
+        oracle_ok = (rc_o == 0)
+        oracle_detail["rc"] = rc_o
+        oracle_detail["stdout"] = out_o.strip()[:300]
+        if err_o.strip():
+            oracle_detail["stderr"] = err_o.strip()[:200]
+    rec("glean_081_seals_and_strict_ct", seals_ok and oracle_ok,
+        {"seals": seal_details, "oracle": oracle_detail})
 
     passed = sum(1 for r in results if r["passed"])
     total = len(results)
