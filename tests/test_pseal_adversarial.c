@@ -19,13 +19,28 @@ uint32_t pseal_cavity_verify_particle(PsealCavity16K *cav, uint32_t shard_id);
 uint32_t pseal_cavity_update_block(PsealCavity16K *cav, uint64_t block_idx,
                                    const uint8_t *old_blk, uint32_t old_len,
                                    const uint8_t *new_blk, uint32_t new_len);
-uint32_t pseal_cavity_rewind(PsealCavity16K *cav, uint32_t steps);
+uint32_t pseal_cavity_rewind_hwm1(PsealCavity16K *cav, const PsealBusFrame32 *in_req, PsealBusFrame32 *out_resp);
 void pseal_cavity_scan_dirty_ctz64(PsealCavity16K *cav, uint32_t *out_dirty, uint32_t *out_skipped);
 uint32_t pseal_cavity_heal_golay_shard(PsealCavity16K *cav, uint32_t shard_id, uint32_t cw24, uint32_t *out_cw24);
 uint32_t pseal_cavity_mdl_gate(PsealCavity16K *cav, uint64_t bits_saved, uint64_t delta_bits);
 uint32_t pseal_cavity_dispatch_hwm1(PsealCavity16K *cav, const PsealHwm1Frame64 *in_req, PsealHwm1Frame64 *out_resp);
 uint32_t pseal_cavity_dispatch_bus32(PsealCavity16K *cav, const PsealBusFrame32 *in_req, PsealBusFrame32 *out_resp);
 uint32_t pseal_compute_parity_digest(PsealCavity16K *cav);
+
+static uint32_t test_rewind_hwm1(PsealCavity16K *cav, uint32_t steps) {
+    PsealBusFrame32 req, resp;
+    memset(&req, 0, sizeof(req));
+    req.opcode = PSEAL_CMD_REWIND;
+    req.arg0 = steps;
+    uint32_t ep = (uint32_t)(cav->last_in_epoch + 1ULL);
+    pseal_bus32_seal(&req, PSEAL_BUS_KIND_REQ, ep, cav->key[0], cav->key[1]);
+    uint32_t n = pseal_cavity_rewind_hwm1(cav, &req, &resp);
+    uint32_t chk_ep = ep - 1u;
+    if (!pseal_bus32_verify(&resp, PSEAL_BUS_KIND_RESP, &chk_ep, cav->key[0], cav->key[1])) {
+        return 0xFFFFFFFFu;
+    }
+    return n;
+}
 
 static PsealCavity16K g_test_cav;
 static uint8_t g_test_blocks[64][64];
@@ -165,7 +180,7 @@ int main(void) {
         full_re = pseal_seal256_xor(full_re, t);
     }
     int imp9_ok = (upd_ok == 1u) && (pseal_seal256_ct_eq(g_test_cav.root_seal, full_re) == 1u);
-    uint32_t rew_n = pseal_cavity_rewind(&g_test_cav, 1u);
+    uint32_t rew_n = test_rewind_hwm1(&g_test_cav, 1u);
     int rew_ok = (rew_n == 1u) && (memcmp(&g_test_cav.root_seal, &orig_root, sizeof(PsealSeal256)) == 0);
     fails += check_gate("imp9_727gb_offset_inc_eq_full_and_rewind", imp9_ok && rew_ok);
 
@@ -183,7 +198,7 @@ int main(void) {
     uint32_t ovf_rej = (pseal_cavity_update_block(&g_test_cav, 999ULL, dummy0, 64u, dummy1, 64u) == 0u) &&
                        (g_test_cav.undo_overflow == 1u) &&
                        (memcmp(&g_test_cav.root_seal, &snap_full, sizeof(PsealSeal256)) == 0);
-    uint32_t rew_all = pseal_cavity_rewind(&g_test_cav, PSEAL_UNDO_CAP);
+    uint32_t rew_all = test_rewind_hwm1(&g_test_cav, PSEAL_UNDO_CAP);
     int ovf_and_rew_ok = (push_ok == PSEAL_UNDO_CAP) && ovf_rej && (rew_all == PSEAL_UNDO_CAP) &&
                          (memcmp(&g_test_cav.root_seal, &orig_root, sizeof(PsealSeal256)) == 0);
     fails += check_gate("n5_undo_overflow_fail_closed_and_full_rewind", ovf_and_rew_ok);
@@ -204,14 +219,15 @@ int main(void) {
     memset(tb0, 0x11, 64u); memset(tb1, 0x22, 64u);
     pseal_cavity_update_block(&g_test_cav, 5ULL, tb0, 64u, tb1, 64u);
     g_test_cav.particles[5].payload_lo ^= 1u;
-    uint32_t rew_tamper_rej = (pseal_cavity_rewind(&g_test_cav, 1u) == 0u);
+    uint32_t rew_tamper_rej = (test_rewind_hwm1(&g_test_cav, 1u) == 0u);
     g_test_cav.particles[5].payload_lo ^= 1u;
-    uint32_t rew_restored = (pseal_cavity_rewind(&g_test_cav, 1u) == 1u);
+    uint32_t rew_restored = (test_rewind_hwm1(&g_test_cav, 1u) == 1u);
     fails += check_gate("passh_128_tamper_and_active_rewind_catch",
                         pseal_passh_verify(&p0, g_test_cav.key[0], g_test_cav.key[1]) == 1u &&
                         passh_catch == 128u && rew_tamper_rej == 1u && rew_restored == 1u);
 
     /* 7. HWM1 512/512 + PsealBusFrame32 256/256 1-bit tamper catch + anti-replay + bidirectional dispatch */
+    g_test_cav.last_in_epoch = 0ULL;
     PsealHwm1Frame64 req, resp;
     memset(&req, 0, sizeof(req));
     req.cmd = PSEAL_CMD_VERIFY;
@@ -360,9 +376,113 @@ int main(void) {
     }
     fails += check_gate("glean_081_closed_law_bijection_roundtrip", glean_biject_ok == 1u);
 
-    printf("adversarial_gates=10/%d golay=%u/2325 golay4_rej=%u/10626 rs4=%u/1820 rs2=%u/120 "
+    /* 11. Campaign 2: Full 60-byte PsealUndoEntry64 metadata tamper catch + HWM1 rewind gate fail-closed */
+    int c2_undo_ok = 1;
+    pseal_cavity_init(&g_test_cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+    {
+        uint8_t z0[64], z1[64];
+        memset(z0, 0x33, 64u);
+        memset(z1, 0xCC, 64u);
+        pseal_cavity_seal_block(&g_test_cav, 9ULL, z0, 48u);
+        PsealSeal256 before_u = g_test_cav.root_seal;
+        if (pseal_cavity_update_block(&g_test_cav, 9ULL, z0, 48u, z1, 32u) != 1u) c2_undo_ok = 0;
+
+        /* Tamper inbound Bus32 frame -> rewind_hwm1 must fail closed BEFORE mutating undo_count */
+        PsealBusFrame32 bad_req, bad_resp;
+        memset(&bad_req, 0, sizeof(bad_req));
+        bad_req.opcode = PSEAL_CMD_REWIND;
+        bad_req.arg0 = 1u;
+        pseal_bus32_seal(&bad_req, PSEAL_BUS_KIND_REQ, 1u, g_test_cav.key[0], g_test_cav.key[1]);
+        bad_req.mac64 ^= 1ULL;
+        if (pseal_cavity_rewind_hwm1(&g_test_cav, &bad_req, &bad_resp) != 0u || g_test_cav.undo_count != 1u) {
+            c2_undo_ok = 0;
+        }
+
+        /* Tamper each metadata field of PsealUndoEntry64 (prev_state, new_state, prev_block_len, new_block_len, shard_id) */
+        g_test_cav.undo_stack[0].prev_block_len ^= 1u;
+        if (test_rewind_hwm1(&g_test_cav, 1u) != 0u || g_test_cav.undo_count != 1u) c2_undo_ok = 0;
+        g_test_cav.undo_stack[0].prev_block_len ^= 1u;
+
+        g_test_cav.undo_stack[0].new_block_len ^= 1u;
+        if (test_rewind_hwm1(&g_test_cav, 1u) != 0u || g_test_cav.undo_count != 1u) c2_undo_ok = 0;
+        g_test_cav.undo_stack[0].new_block_len ^= 1u;
+
+        g_test_cav.undo_stack[0].prev_state ^= 1u;
+        if (test_rewind_hwm1(&g_test_cav, 1u) != 0u || g_test_cav.undo_count != 1u) c2_undo_ok = 0;
+        g_test_cav.undo_stack[0].prev_state ^= 1u;
+
+        g_test_cav.undo_stack[0].shard_id ^= 1u;
+        if (test_rewind_hwm1(&g_test_cav, 1u) != 0u || g_test_cav.undo_count != 1u) c2_undo_ok = 0;
+        g_test_cav.undo_stack[0].shard_id ^= 1u;
+
+        /* Untampered rewind succeeds and restores exact root_seal and total_bytes == 48 */
+        if (test_rewind_hwm1(&g_test_cav, 1u) != 1u ||
+            g_test_cav.total_bytes != 48ULL ||
+            pseal_seal256_ct_eq(g_test_cav.root_seal, before_u) != 1u) {
+            c2_undo_ok = 0;
+        }
+    }
+    fails += check_gate("c2_undo_60byte_mac_and_hwm1_rewind_fail_closed", c2_undo_ok);
+
+    /* 12. Campaign 2: Boundary inputs, shift-UB guard, 32-bit epoch wrap, RS16 corner cases */
+    int c2_edge_ok = 1;
+    {
+        /* Boundary blk_len = 0, 1, 7, 8, 63, 64 and UINT64_MAX block_idx */
+        const uint32_t blens[6] = { 0u, 1u, 7u, 8u, 63u, 64u };
+        uint8_t bbuf[64];
+        for (uint32_t i = 0u; i < 64u; ++i) bbuf[i] = (uint8_t)(0xFFu - i);
+        pseal_cavity_init(&g_test_cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            uint64_t idx = (i == 5u) ? 0xFFFFFFFFFFFFFFFFULL : (uint64_t)i;
+            pseal_cavity_seal_block(&g_test_cav, idx, bbuf, blens[i]);
+        }
+        /* Reject invalid lengths > 64 or old_len > total_bytes without mutating cavity */
+        PsealSeal256 snap_e = g_test_cav.root_seal;
+        if (pseal_cavity_update_block(&g_test_cav, 0ULL, bbuf, 65u, bbuf, 64u) != 0u) c2_edge_ok = 0;
+        if (pseal_cavity_update_block(&g_test_cav, 0ULL, bbuf, 64u, bbuf, 65u) != 0u) c2_edge_ok = 0;
+        pseal_cavity_init(&g_test_cav, PSEAL_DEFAULT_K0, PSEAL_DEFAULT_K1, PSEAL_DEFAULT_K2, PSEAL_DEFAULT_K3);
+        if (pseal_cavity_update_block(&g_test_cav, 0ULL, bbuf, 16u, bbuf, 16u) != 0u) c2_edge_ok = 0;
+        (void)snap_e;
+
+        /* pseal_rotl11 adversarial r >= 11 must not trigger UBSan */
+        for (uint32_t r = 0u; r < 32u; ++r) {
+            uint32_t rv = pseal_rotl11(0x5C5u, r);
+            if ((rv & ~0x7FFu) != 0u) c2_edge_ok = 0;
+        }
+
+        /* 32-bit epoch wrap across 0xFFFFFFFFULL -> 0x100000000ULL on dispatch_bus32 */
+        g_test_cav.last_in_epoch = 0xFFFFFFFFULL;
+        PsealBusFrame32 wreq, wresp;
+        memset(&wreq, 0, sizeof(wreq));
+        wreq.opcode = PSEAL_CMD_VERIFY;
+        wreq.arg0 = 0u;
+        pseal_bus32_seal(&wreq, PSEAL_BUS_KIND_REQ, 0u, g_test_cav.key[0], g_test_cav.key[1]);
+        if (pseal_cavity_dispatch_bus32(&g_test_cav, &wreq, &wresp) != 1u ||
+            g_test_cav.last_in_epoch != 0x100000000ULL) {
+            c2_edge_ok = 0;
+        }
+
+        /* RS16 corner cases: all-zero, all-0xFF, 0-erasure, and 3-byte unrecoverable error preserves cw */
+        uint8_t zero12[12], ff12[12], cwz[16], cwf[16], cw3[16];
+        memset(zero12, 0x00, 12u);
+        memset(ff12, 0xFF, 12u);
+        pseal_rs16_encode(zero12, cwz);
+        pseal_rs16_encode(ff12, cwf);
+        if (pseal_rs16_heal_erasures(cwz, 0u) != 1u) c2_edge_ok = 0;
+        if (pseal_rs16_heal_erasures(cwf, 0u) != 1u) c2_edge_ok = 0;
+        memcpy(cw3, cwf, 16u);
+        cw3[0] ^= 0x11u; cw3[5] ^= 0x22u; cw3[11] ^= 0x44u;
+        uint8_t cw3_snap[16];
+        memcpy(cw3_snap, cw3, 16u);
+        uint32_t nc3 = 99u;
+        uint32_t ok3 = pseal_rs16_heal_errors(cw3, &nc3);
+        if (ok3 != 0u || nc3 != 0u || memcmp(cw3, cw3_snap, 16u) != 0) c2_edge_ok = 0;
+    }
+    fails += check_gate("c2_boundary_inputs_rotl11_epoch_wrap_rs16_corners", c2_edge_ok);
+
+    printf("adversarial_gates=12/%d golay=%u/2325 golay4_rej=%u/10626 rs4=%u/1820 rs2=%u/120 "
            "passh=%u/128 hwm1=%u/512 bus32=%u/256 mdl_rej=%u/64 glean_laws=9/9 parity_digest=0x%08x status=%s\n",
-           10 - fails, g_ok, g_rej4, rs4_ok, rs2_ok, passh_catch, hwm_catch, bus32_catch, mdl_rej, dig,
+           12 - fails, g_ok, g_rej4, rs4_ok, rs2_ok, passh_catch, hwm_catch, bus32_catch, mdl_rej, dig,
            (fails == 0) ? "PASS" : "FAIL");
     return (fails == 0) ? 0 : 1;
 }

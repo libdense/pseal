@@ -2,7 +2,7 @@
 /*
  * bin/pseal.mjs — Zero-dependency Node ESM CLI backed by 0-import wasm/pseal.wasm
  * Uses async WebAssembly.instantiate(bytes, {}) to avoid browser/main-thread 4 KiB sync trap,
- * and gates every command through bidirectional 32 B 1-byte-opcode PsealBusFrame32 verification.
+ * and gates every command through bidirectional JS <-> WASM 32 B HWM1 PsealBusFrame32 signing & verification.
  */
 
 import { readFile, open } from "node:fs/promises";
@@ -12,9 +12,88 @@ import { fileURLToPath } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = resolve(__dirname, "..", "wasm", "pseal.wasm");
 
+const HWM1_MAGIC = 0x314D5748;
+const BUS_KIND_REQ = 1;
+const BUS_KIND_RESP = 2;
 const CMD_VERIFY = 1;
 const CMD_SEAL_BLOCK = 2;
 const CMD_HEAL_STRIPE = 4;
+
+const MASK64 = 0xFFFFFFFFFFFFFFFFn;
+const PSEAL_K0 = 0x505345414C5F4B30n;
+const PSEAL_K1 = 0x534F465453504143n;
+const BUS32_K0 = PSEAL_K0 ^ 0x4255533332n;
+
+function rotl64(x, r) {
+  const s = BigInt(r & 63);
+  return s === 0n ? (x & MASK64) : (((x << s) | (x >> (64n - s))) & MASK64);
+}
+
+function sipRound(st) {
+  st[0] = (st[0] + st[1]) & MASK64; st[1] = rotl64(st[1], 13) ^ st[0]; st[0] = rotl64(st[0], 32);
+  st[2] = (st[2] + st[3]) & MASK64; st[3] = rotl64(st[3], 16) ^ st[2];
+  st[0] = (st[0] + st[3]) & MASK64; st[3] = rotl64(st[3], 21) ^ st[0];
+  st[2] = (st[2] + st[1]) & MASK64; st[1] = rotl64(st[1], 17) ^ st[2]; st[2] = rotl64(st[2], 32);
+}
+
+function siparxHwm1Mac64_24B(w0, w1, w2, k0, k1) {
+  const st = [
+    (0x736F6D6570736575n ^ k0) & MASK64,
+    (0x646F72616E646F6Dn ^ k1) & MASK64,
+    (0x6C7967656E657261n ^ k0) & MASK64,
+    (0x7465646279746573n ^ k1) & MASK64,
+  ];
+  for (const m of [w0, w1, w2]) {
+    st[3] ^= m;
+    sipRound(st);
+    sipRound(st);
+    st[0] ^= m;
+  }
+  st[2] ^= 0xFFn ^ 24n;
+  for (let r = 0; r < 4; r++) sipRound(st);
+  return ((st[0] ^ st[1]) ^ (st[2] ^ st[3])) & MASK64;
+}
+
+function signHwm1Bus32(mem, ptr, opcode, epoch, arg0, digest64 = 0n) {
+  const dv = new DataView(mem.buffer, ptr, 32);
+  dv.setUint32(0, HWM1_MAGIC, true);
+  dv.setUint8(4, opcode & 0xFF);
+  dv.setUint8(5, BUS_KIND_REQ);
+  dv.setUint8(6, 0);
+  dv.setUint8(7, 0);
+  dv.setUint32(8, epoch >>> 0, true);
+  dv.setUint32(12, arg0 >>> 0, true);
+  dv.setBigUint64(16, digest64 & MASK64, true);
+  const w0 = dv.getBigUint64(0, true);
+  const w1 = dv.getBigUint64(8, true);
+  const w2 = dv.getBigUint64(16, true);
+  const mac64 = siparxHwm1Mac64_24B(w0, w1, w2, BUS32_K0, PSEAL_K1);
+  dv.setBigUint64(24, mac64, true);
+}
+
+function verifyHwm1Bus32(mem, ptr, expectedEpoch) {
+  const dv = new DataView(mem.buffer, ptr, 32);
+  const magic = dv.getUint32(0, true);
+  const kind = dv.getUint8(5);
+  const epoch = dv.getUint32(8, true);
+  const mac64 = dv.getBigUint64(24, true);
+  if (magic !== HWM1_MAGIC || kind !== BUS_KIND_RESP || epoch !== (expectedEpoch >>> 0)) {
+    return false;
+  }
+  const w0 = dv.getBigUint64(0, true);
+  const w1 = dv.getBigUint64(8, true);
+  const w2 = dv.getBigUint64(16, true);
+  const expectMac = siparxHwm1Mac64_24B(w0, w1, w2, BUS32_K0, PSEAL_K1);
+  return expectMac === mac64;
+}
+
+function dispatchHwm1Bus32(wasm, opcode, epoch, arg0) {
+  const reqPtr = wasm.pseal_wasm_req32_ptr() >>> 0;
+  const respPtr = wasm.pseal_wasm_resp32_ptr() >>> 0;
+  signHwm1Bus32(wasm.memory, reqPtr, opcode, epoch, arg0, 0n);
+  if ((wasm.pseal_wasm_dispatch_bus32() >>> 0) !== 1) return false;
+  return verifyHwm1Bus32(wasm.memory, respPtr, epoch);
+}
 
 async function loadWasm() {
   const bytes = await readFile(WASM_PATH);
@@ -34,7 +113,7 @@ function formatRoot(wasm) {
 
 async function cmdVerify(wasm) {
   const dig = (wasm.pseal_wasm_verify_self() >>> 0);
-  const busOk = (wasm.pseal_wasm_bus32_roundtrip(CMD_VERIFY, 3, 12) >>> 0) === 1;
+  const busOk = dispatchHwm1Bus32(wasm, CMD_VERIFY, 3, 12);
   const ok = dig !== 0 && busOk;
   console.log(`wasm_parity_digest=0x${dig.toString(16).padStart(8, "0")} bus32_verified=${busOk ? 1 : 0} status=${ok ? "PASS" : "FAIL"}`);
   process.exitCode = ok ? 0 : 1;
@@ -42,7 +121,7 @@ async function cmdVerify(wasm) {
 
 async function cmdSealFile(wasm, filePath) {
   wasm.pseal_wasm_init(0);
-  if ((wasm.pseal_wasm_bus32_roundtrip(CMD_SEAL_BLOCK, 1, 0) >>> 0) !== 1) {
+  if (!dispatchHwm1Bus32(wasm, CMD_SEAL_BLOCK, 1, 0)) {
     console.error("error: inbound HWM1 Bus32 verification failed");
     process.exitCode = 3;
     return;
@@ -74,7 +153,7 @@ async function cmdSealFile(wasm, filePath) {
   } finally {
     await fh.close();
   }
-  const busOut = (wasm.pseal_wasm_bus32_roundtrip(CMD_SEAL_BLOCK, 2, Number(bidx & 0xFFFFFFFFn)) >>> 0) === 1;
+  const busOut = dispatchHwm1Bus32(wasm, CMD_SEAL_BLOCK, 2, Number(bidx & 0xFFFFFFFFn));
   const dtMs = performance.now() - t0;
   console.log(`file=${filePath} bytes=${totalBytes} blocks=${bidx} root=${formatRoot(wasm)} bus32_verified=${busOut ? 1 : 0} wall_ms=${dtMs.toFixed(3)}`);
   if (!busOut) process.exitCode = 3;
@@ -82,7 +161,7 @@ async function cmdSealFile(wasm, filePath) {
 
 async function cmdHealTest(wasm) {
   wasm.pseal_wasm_init(0);
-  const busIn = (wasm.pseal_wasm_bus32_roundtrip(CMD_HEAL_STRIPE, 1, 0) >>> 0) === 1;
+  const busIn = dispatchHwm1Bus32(wasm, CMD_HEAL_STRIPE, 1, 0);
   const cw0 = wasm.pseal_wasm_golay_encode(0xA5C) >>> 0;
   const err3 = cw0 ^ ((1 << 0) | (1 << 11) | (1 << 23));
   const res3 = wasm.pseal_wasm_golay_decode(err3) >>> 0;
@@ -106,7 +185,7 @@ async function cmdHealTest(wasm) {
   for (let i = 0; i < 16; i++) {
     if (mem[ioPtr + 64 + i] !== orig[i]) rsEq = false;
   }
-  const busOut = (wasm.pseal_wasm_bus32_roundtrip(CMD_HEAL_STRIPE, 2, 0) >>> 0) === 1;
+  const busOut = dispatchHwm1Bus32(wasm, CMD_HEAL_STRIPE, 2, 0);
 
   const ok = busIn && busOut && ok3 && ok4 && rsOk && rsEq;
   console.log(`wasm_golay3=${ok3 ? 1 : 0} wasm_golay4_reject=${ok4 ? 1 : 0} wasm_rs4_erasure=${rsOk && rsEq ? 1 : 0} bus32_verified=${busIn && busOut ? 1 : 0} status=${ok ? "PASS" : "FAIL"}`);
@@ -115,6 +194,11 @@ async function cmdHealTest(wasm) {
 
 async function cmdBench(wasm, fast) {
   wasm.pseal_wasm_init(0);
+  if (!dispatchHwm1Bus32(wasm, CMD_HEAL_STRIPE, 1, 0)) {
+    console.error("error: inbound HWM1 Bus32 verification failed");
+    process.exitCode = 3;
+    return;
+  }
   const iters = fast ? 50000 : 200000;
   const cw0 = wasm.pseal_wasm_golay_encode(0xB6D) >>> 0;
   const t0 = performance.now();

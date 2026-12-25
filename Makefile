@@ -4,7 +4,7 @@ CLANG14 ?= clang-14
 NVCC    ?= nvcc
 LEAN ?= $(shell command -v lean 2>/dev/null || echo $(HOME)/.elan/bin/lean)
 NODE    ?= node
-GLEAN   ?= $(shell command -v glean 2>/dev/null || echo /home/meganerd/colony-workflows/glean/.build/toolchain/bin/glean)
+GLEAN   ?= $(shell command -v glean 2>/dev/null || echo $(HOME)/colony-workflows/glean/.build/toolchain/bin/glean)
 PREFIX  ?= $(HOME)/.local
 GPU_LOCK ?= /dev/shm/colony_rtx3070_gpu.lock
 
@@ -22,7 +22,7 @@ WASM_FLAGS := --target=wasm32 -Oz -msimd128 -mbulk-memory -fno-builtin -nostdlib
 NVCC_FLAGS := -ccbin $(CLANG14) -O3 --fmad=false -Iinclude -Ibuild \
               -Xptxas=-v,--warn-on-local-memory-usage,--warn-on-spills
 
-.PHONY: all law cpu wasm cuda lean test adversarial bench verify install clean help
+.PHONY: all law cpu wasm cuda lean glean-true test adversarial bench verify install clean help
 
 all: cpu wasm
 
@@ -74,7 +74,14 @@ bin/pseal_gpu_sm75.cubin: cuda/pseal_gpu_sm86.cu include/pseal_abi.h $(LAW_INCS)
 lean:
 	$(LEAN) -DwarningAsError=true lean/PsealProofs.lean
 
-test: all
+glean-true: $(LAW_INCS) | bin
+	$(CC) $(CFLAGS_O3) -DGLEAN_TRUE -DPSEAL_NATIVE_MAIN src/pseal_core.c -o bin/pseal_glean_true
+	$(CC) $(CFLAGS_O3) -DGLEAN_TRUE tests/test_pseal_adversarial.c src/pseal_core.c -o bin/test_pseal_glean_true
+	@OUT1=$$(./bin/pseal_glean_true verify 2>&1); echo "$$OUT1"; echo "$$OUT1" | grep -q "and 0 of them were wrong"
+	@OUT2=$$(./bin/test_pseal_glean_true 2>&1); echo "$$OUT2"; echo "$$OUT2" | grep -q "and 0 of them were wrong"
+	@rm -f bin/pseal_glean_true bin/test_pseal_glean_true
+
+test: all glean-true
 	./bin/pseal_o0 verify
 	./bin/pseal verify
 	./bin/pseal_clang verify

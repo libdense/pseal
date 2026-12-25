@@ -251,20 +251,30 @@ def main() -> int:
             "law_count": len(data.get("laws", [])),
         }
     inc_paths = [repo / "build" / "pseal_sip_imp9.inc", repo / "build" / "pseal_ecc_heal.inc"]
-    oracle_path = Path("/home/meganerd/colony-workflows/sovereign-harness/sovereign_harness/softspace_oracle_v7.py")
+    oracle_env = os.environ.get("SOFTSPACE_ORACLE_V7", "")
+    oracle_path = Path(oracle_env) if oracle_env else (
+        Path.home() / "colony-workflows" / "sovereign-harness" / "sovereign_harness" / "softspace_oracle_v7.py"
+    )
     oracle_ok = all(p.is_file() for p in inc_paths)
     oracle_detail: dict[str, Any] = {"incs_present": oracle_ok}
     if oracle_ok and oracle_path.is_file():
-        rc_o, out_o, err_o = _run(
+        rc_o1, out_o1, err_o1 = _run(
             [sys.executable, "-B", "-O", str(oracle_path), "audit", "--strict-ct", "--strict-zero-lut",
              str(inc_paths[0]), str(inc_paths[1])],
             repo,
         )
-        oracle_ok = (rc_o == 0)
-        oracle_detail["rc"] = rc_o
-        oracle_detail["stdout"] = out_o.strip()[:300]
-        if err_o.strip():
-            oracle_detail["stderr"] = err_o.strip()[:200]
+        rc_o2, out_o2, err_o2 = _run(
+            [sys.executable, "-B", "-O", str(oracle_path), "audit", "--strict-ct", "--strict-zero-lut",
+             "--require-hwm1", "--check-wasm", "wasm/pseal.wasm",
+             "include/pseal_abi.h", "src/pseal_core.c", "bin/pseal.mjs", "cuda/pseal_gpu_sm86.cu"],
+            repo,
+        )
+        oracle_ok = (rc_o1 == 0) and (rc_o2 == 0)
+        oracle_detail["inc_rc"] = rc_o1
+        oracle_detail["repo_rc"] = rc_o2
+        oracle_detail["repo_stdout"] = out_o2.strip()[:400]
+        if err_o1.strip() or err_o2.strip():
+            oracle_detail["stderr"] = (err_o1 + " " + err_o2).strip()[:200]
     rec("glean_081_seals_and_strict_ct", seals_ok and oracle_ok,
         {"seals": seal_details, "oracle": oracle_detail})
 

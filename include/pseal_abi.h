@@ -498,6 +498,16 @@ PSEAL_HD_HEAVY uint32_t pseal_bus32_verify(const PsealBusFrame32 *f, uint8_t exp
     return ok;
 }
 
+PSEAL_HD_HEAVY void pseal_hwm1_bus32_seal(PsealBusFrame32 *f, uint8_t kind, uint32_t epoch,
+                                          uint64_t k0, uint64_t k1) {
+    pseal_bus32_seal(f, kind, epoch, k0, k1);
+}
+
+PSEAL_HD_HEAVY uint32_t pseal_hwm1_bus32_verify(const PsealBusFrame32 *f, uint8_t exp_kind,
+                                                uint32_t *last_epoch, uint64_t k0, uint64_t k1) {
+    return pseal_bus32_verify(f, exp_kind, last_epoch, k0, k1);
+}
+
 PSEAL_HD_HEAVY uint32_t pseal_passh_compute_tag26(uint32_t shard_id, uint32_t payload_lo,
                                                   uint32_t payload_hi, uint32_t meta6,
                                                   uint64_t k0, uint64_t k1) {
@@ -769,10 +779,11 @@ PSEAL_HD_HEAVY uint32_t pseal_rs16_heal_errors(uint8_t cw[16], uint32_t *out_cor
  * ============================================================================ */
 
 PSEAL_HD uint32_t pseal_rotl11(uint32_t x, uint32_t r) {
-    /* r in 0..10 */
-    uint32_t sh = r;
-    uint32_t inv_sh = 11u - r;
-    uint32_t z_m = pseal_ct_mask_zero_u32(r);
+    /* r in 0..10; branchless clamp for r >= 11 prevents shift UB on adversarial inputs */
+    uint32_t in_rng = pseal_ct_mask_lt_u32(r, 11u);
+    uint32_t sh = r & in_rng;
+    uint32_t inv_sh = 11u - sh;
+    uint32_t z_m = pseal_ct_mask_zero_u32(sh);
     uint32_t rot = ((x << sh) | (x >> inv_sh)) & 0x7FFu;
     return pseal_ct_select_u32(z_m, x & 0x7FFu, rot);
 }
