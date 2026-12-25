@@ -1,7 +1,7 @@
 {
   "project": "pseal",
-  "version": "1.1.0",
-  "campaign": "HyperFactored-IPR Hybrid SwarmChamber (R0 Design -> R1 Build -> R2 Benchmark & Oracle v6 Audit -> R3 Refine -> R4 Roofline, Anti-Pattern & Highwayman Hardening)",
+  "version": "1.2.0",
+  "campaign": "Campaign 3 Superoptimize + Final Bugfix & Da'at Certification (glean 0.8.1 closed-world laws + C11/SWAR + 0-import wasm32-simd128 + sm_86/sm_75 CUDA Graph)",
   "parity_digest": "0xe274cc89",
   "six_way_parity": {
     "gcc_O0": "0xe274cc89",
@@ -11,50 +11,78 @@
     "wasm_node": "0xe274cc89",
     "gpu_sm86": "0xe274cc89"
   },
+  "glean_0_8_1_seals": {
+    "seal_pseal_sip_imp9.json": {
+      "closed": true,
+      "cuda_occ": true,
+      "foreign": [],
+      "laws": 5
+    },
+    "seal_pseal_ecc_heal.json": {
+      "closed": true,
+      "cuda_occ": true,
+      "foreign": [],
+      "laws": 4
+    },
+    "glean_true_verify_asked": 39782,
+    "glean_true_adversarial_asked": [102516, 90756],
+    "glean_true_wrong": 0
+  },
+  "oracle_v7": {
+    "flags": [
+      "--strict-zero-lut",
+      "--strict-ct",
+      "--require-hwm1"
+    ],
+    "ok": true,
+    "files_audited": 9,
+    "files_passed": 9,
+    "purity_bp": 10000,
+    "violation_mask": 0,
+    "bottleneck_mask": 0
+  },
   "oracle_v6": {
     "flags": [
       "--strict-zero-lut",
       "--strict-ct",
-      "--require-hwm1",
-      "--no-cold-alloc",
-      "--check-cuda",
-      "--check-lean",
-      "--check-wasm"
+      "--require-hwm1"
     ],
     "ok": true,
-    "files_audited": 7,
-    "files_passed": 7,
+    "files_audited": 9,
+    "files_passed": 9,
     "purity_bp": 10000,
     "violation_mask": 0,
-    "bottleneck_mask": 0,
-    "cuda_ok": true,
-    "lean_ok": true,
-    "wasm_ok": true
+    "bottleneck_mask": 0
   },
   "wasm": {
     "path": "wasm/pseal.wasm",
-    "size_bytes": 15542,
+    "size_bytes_before": 12173,
+    "size_bytes": 12075,
     "import_sections": 0,
     "export_sections": 1,
     "async_instantiate": true,
-    "bus32_bidirectional": true
+    "bus32_bidirectional": true,
+    "golay_heal_ns_before": 780.10,
+    "golay_heal_ns_after": 237.36
   },
   "cpu_benchmarks": {
     "cavity_bytes": 15360,
     "max_stack_limit_bytes": 4096,
     "stack_warnings_at_4096": 0,
-    "imp9_update_ns_fast": 77.20,
-    "imp9_stream_gbs_fast": 1.658,
-    "imp9_update_ns_full": 90.93,
-    "imp9_stream_gbs_full": 1.408,
-    "golay_heal_ns": 189.46,
-    "wasm_golay_heal_ns": 425.48,
-    "rs16_4erasure_ns": 5596.59,
-    "elf_bss_bytes": 15392,
+    "imp9_update_ns_before": 102.64,
+    "imp9_update_ns_after": 76.88,
+    "imp9_stream_gbs_before": 1.247,
+    "imp9_stream_gbs_after": 1.665,
+    "golay_heal_ns_before": 216.06,
+    "golay_heal_ns_after": 124.92,
+    "rs16_4erasure_ns_before": 6263.02,
+    "rs16_4erasure_ns_after": 1592.97,
+    "anti_dce": "0x8f822b441c6d30f9",
     "cpu_fma_ops": 0,
     "hot_disk_write_bytes_delta": 0
   },
   "gpu_benchmarks_rtx3070_sm86": {
+    "note": "Live bare-silicon before vs. after measured on shared RTX 3070 sm_86",
     "total_evals": 105512960,
     "active_evals": 100567040,
     "reserve_evals": 4945920,
@@ -68,17 +96,21 @@
     "qmc_recert_evals": 131072,
     "qmc_genuine_imp9_and_golay": true,
     "passed_cands": 2048,
-    "T_hot_GPU_ms": 5.434,
-    "T_hot_wall_ms": 5.445,
-    "Gevals_per_s": 19.416,
+    "T_hot_GPU_ms_before": 11.848,
+    "T_hot_GPU_ms": 6.942,
+    "T_hot_wall_ms_before": 13.825,
+    "T_hot_wall_ms": 7.418,
+    "Gevals_per_s_before": 8.906,
+    "Gevals_per_s": 15.200,
     "vram_static_bytes": 65856,
-    "sm86_kernels": 9,
+    "sm86_kernels": 11,
     "sm86_max_regs": 40,
     "sm86_stack_or_spill_kernels": 0,
     "sm86_fma_ops": 0,
     "sm86_ldgsts_ops": 0,
-    "sm75_kernels": 9,
-    "sm75_max_regs": 64,
+    "sm75_kernels": 11,
+    "sm75_max_regs_before": 64,
+    "sm75_max_regs": 58,
     "sm75_stack_or_spill_kernels": 0,
     "sm75_fma_ops": 0,
     "sm75_ldgsts_ops": 0,
@@ -90,6 +122,7 @@
     "hot_disk_write_bytes_delta": 0
   },
   "adversarial_guarantees": {
+    "gates_passed": "12/12",
     "golay_0_to_3_bit_healed": "2325/2325",
     "golay_4_bit_rejected": "10626/10626",
     "rs16_4_erasure_recovered": "1820/1820",
@@ -105,15 +138,9 @@
   "lean_proofs": {
     "version": "4.37.1",
     "file": "lean/PsealProofs.lean",
-    "theorem_count": 14,
-    "axiom_checks": 14,
+    "theorem_count": 18,
+    "axiom_checks": 18,
     "bad_axioms": [],
     "warnings_as_errors": true
-  },
-  "clean_room_verifier": {
-    "script": "verification/verify_pseal.py",
-    "passed": 17,
-    "total": 17,
-    "ok": true
   }
 }

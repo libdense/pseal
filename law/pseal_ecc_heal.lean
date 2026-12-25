@@ -26,34 +26,44 @@ world pseal_ecc_heal closed where
     rs_fb[k]     : u32 lent  -- lent feedback wire for bijective GF(2^8) LFSR step
   fns
     pg_u32(x) = x & 4294967295
-    pg_is_nz32(x) = shrl(pg_u32(x) | subl(0, pg_u32(x)), 63) & 1
-    pg_is_zero32(x) = pg_is_nz32(x) ^ 1
-    pg_mask_zero(x) = pg_u32(subl(0, pg_is_zero32(x)))
-    pg_mask_eq(a, b) = pg_mask_zero(a ^ b)
-    pg_sel(m, a, b) = (a & m) | (b & (m ^ 4294967295))
     pg_bit_m(v, i) = pg_u32(subl(0, shrl(v, i) & 1))
     pg_bit8(v, i) = subl(0, shrl(v, i) & 1) & 255
-    pg_rotl11(x, r) = pg_sel(pg_mask_zero(r), x & 2047, (shll(x & 2047, r) | shrl(x & 2047, subl(11, r))) & 2047)
-    pg_row_b(r) = pg_sel(pg_mask_eq(r, 11), 2047, pg_rotl11(1477, r & 15) | 2048)
-    pg_row_bt(r) = pg_sel(pg_mask_eq(r, 11), 2047, pg_rotl11(571, r & 15) | 2048)
     pg_gf_mul_g3(a) = (8 & pg_bit8(a, 0)) ^ (16 & pg_bit8(a, 1)) ^ (32 & pg_bit8(a, 2)) ^ (64 & pg_bit8(a, 3)) ^ (128 & pg_bit8(a, 4)) ^ (27 & pg_bit8(a, 5)) ^ (54 & pg_bit8(a, 6)) ^ (108 & pg_bit8(a, 7))
     pg_gf_mul_g2(a) = (36 & pg_bit8(a, 0)) ^ (72 & pg_bit8(a, 1)) ^ (144 & pg_bit8(a, 2)) ^ (59 & pg_bit8(a, 3)) ^ (118 & pg_bit8(a, 4)) ^ (236 & pg_bit8(a, 5)) ^ (195 & pg_bit8(a, 6)) ^ (157 & pg_bit8(a, 7))
     pg_gf_mul_g1(a) = (120 & pg_bit8(a, 0)) ^ (240 & pg_bit8(a, 1)) ^ (251 & pg_bit8(a, 2)) ^ (237 & pg_bit8(a, 3)) ^ (193 & pg_bit8(a, 4)) ^ (153 & pg_bit8(a, 5)) ^ (41 & pg_bit8(a, 6)) ^ (82 & pg_bit8(a, 7))
     pg_gf_mul_g0(a) = (85 & pg_bit8(a, 0)) ^ (170 & pg_bit8(a, 1)) ^ (79 & pg_bit8(a, 2)) ^ (158 & pg_bit8(a, 3)) ^ (39 & pg_bit8(a, 4)) ^ (78 & pg_bit8(a, 5)) ^ (156 & pg_bit8(a, 6)) ^ (35 & pg_bit8(a, 7))
-    pg_gf_mul_g0inv(a) = (36 & pg_bit8(a, 0)) ^ (72 & pg_bit8(a, 1)) ^ (144 & pg_bit8(a, 2)) ^ (59 & pg_bit8(a, 3)) ^ (118 & pg_bit8(a, 4)) ^ (236 & pg_bit8(a, 5)) ^ (195 & pg_bit8(a, 6)) ^ (157 & pg_bit8(a, 7))
+    pg_gf_mul_g0inv(a) = pg_gf_mul_g2(a)
 
-/-- Constant-time zero-LUT Golay [24,12,8] Feistel parity map: g_lo ^= B * g_hi. -/
+/-- Constant-time zero-LUT Golay [24,12,8] Feistel parity map: g_lo ^= B * g_hi (unrolled). -/
 law pseal_golay_feistel_b() of pseal_ecc_heal {
-  each i < 12 {
-    g_lo[0] ^= pg_row_b(i) & pg_bit_m(g_hi[0], i) & 4095
-  }
+  g_lo[0] ^= 3525 & pg_bit_m(g_hi[0], 0)
+  g_lo[0] ^= 2955 & pg_bit_m(g_hi[0], 1)
+  g_lo[0] ^= 3862 & pg_bit_m(g_hi[0], 2)
+  g_lo[0] ^= 3629 & pg_bit_m(g_hi[0], 3)
+  g_lo[0] ^= 3163 & pg_bit_m(g_hi[0], 4)
+  g_lo[0] ^= 2231 & pg_bit_m(g_hi[0], 5)
+  g_lo[0] ^= 2414 & pg_bit_m(g_hi[0], 6)
+  g_lo[0] ^= 2780 & pg_bit_m(g_hi[0], 7)
+  g_lo[0] ^= 3512 & pg_bit_m(g_hi[0], 8)
+  g_lo[0] ^= 2929 & pg_bit_m(g_hi[0], 9)
+  g_lo[0] ^= 3810 & pg_bit_m(g_hi[0], 10)
+  g_lo[0] ^= 2047 & pg_bit_m(g_hi[0], 11)
 }
 
-/-- Constant-time zero-LUT Golay [24,12,8] Feistel transpose map: g_hi ^= B^T * g_lo. -/
+/-- Constant-time zero-LUT Golay [24,12,8] Feistel transpose map: g_hi ^= B^T * g_lo (unrolled). -/
 law pseal_golay_feistel_bt() of pseal_ecc_heal {
-  each i < 12 {
-    g_hi[0] ^= pg_row_bt(i) & pg_bit_m(g_lo[0], i) & 4095
-  }
+  g_hi[0] ^= 2619 & pg_bit_m(g_lo[0], 0)
+  g_hi[0] ^= 3190 & pg_bit_m(g_lo[0], 1)
+  g_hi[0] ^= 2285 & pg_bit_m(g_lo[0], 2)
+  g_hi[0] ^= 2522 & pg_bit_m(g_lo[0], 3)
+  g_hi[0] ^= 2996 & pg_bit_m(g_lo[0], 4)
+  g_hi[0] ^= 3944 & pg_bit_m(g_lo[0], 5)
+  g_hi[0] ^= 3793 & pg_bit_m(g_lo[0], 6)
+  g_hi[0] ^= 3491 & pg_bit_m(g_lo[0], 7)
+  g_hi[0] ^= 2887 & pg_bit_m(g_lo[0], 8)
+  g_hi[0] ^= 3726 & pg_bit_m(g_lo[0], 9)
+  g_hi[0] ^= 3357 & pg_bit_m(g_lo[0], 10)
+  g_hi[0] ^= 2047 & pg_bit_m(g_lo[0], 11)
 }
 
 /-- Constant-time Golay [24,12,8] reversible error-correction heal step. -/

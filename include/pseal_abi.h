@@ -252,10 +252,28 @@ PSEAL_HD uint64_t pseal_ct_select_u64(uint64_t mask, uint64_t a, uint64_t b) {
 }
 
 PSEAL_HD uint32_t pseal_ct_popcnt32(uint32_t x) {
+#if defined(__CUDA_ARCH__)
+    return (uint32_t)__popc(x);
+#elif defined(__wasm__)
+    return (uint32_t)__builtin_popcount(x);
+#else
     x = x - ((x >> 1u) & 0x55555555u);
     x = (x & 0x33333333u) + ((x >> 2u) & 0x33333333u);
     x = (x + (x >> 4u)) & 0x0F0F0F0Fu;
     return (x * 0x01010101u) >> 24u;
+#endif
+}
+
+PSEAL_HD uint32_t pseal_ct_popcnt12(uint32_t x) {
+#if defined(__CUDA_ARCH__)
+    return (uint32_t)__popc(x);
+#elif defined(__wasm__)
+    return (uint32_t)__builtin_popcount(x);
+#else
+    x = x - ((x >> 1u) & 0x555u);
+    x = (x & 0x333u) + ((x >> 2u) & 0x333u);
+    return (x & 0x0Fu) + ((x >> 4u) & 0x0Fu) + (x >> 8u);
+#endif
 }
 
 PSEAL_HD uint32_t pseal_ct_ctz64(uint64_t x) {
@@ -275,13 +293,22 @@ PSEAL_HD uint64_t pseal_rotl64(uint64_t x, uint32_t r) {
 }
 
 PSEAL_HD uint64_t pseal_load_le64(const uint8_t *p) {
+#if !defined(__CUDACC__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint64_t v = 0ULL;
+    __builtin_memcpy(&v, p, 8u);
+    return v;
+#else
     return ((uint64_t)p[0])        | ((uint64_t)p[1] << 8u)  |
            ((uint64_t)p[2] << 16u) | ((uint64_t)p[3] << 24u) |
            ((uint64_t)p[4] << 32u) | ((uint64_t)p[5] << 40u) |
            ((uint64_t)p[6] << 48u) | ((uint64_t)p[7] << 56u);
+#endif
 }
 
 PSEAL_HD void pseal_store_le64(uint8_t *p, uint64_t v) {
+#if !defined(__CUDACC__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    __builtin_memcpy(p, &v, 8u);
+#else
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8u) & 0xFFu);
     p[2] = (uint8_t)((v >> 16u) & 0xFFu);
@@ -290,11 +317,18 @@ PSEAL_HD void pseal_store_le64(uint8_t *p, uint64_t v) {
     p[5] = (uint8_t)((v >> 40u) & 0xFFu);
     p[6] = (uint8_t)((v >> 48u) & 0xFFu);
     p[7] = (uint8_t)((v >> 56u) & 0xFFu);
+#endif
 }
 
 PSEAL_HD uint32_t pseal_load_le32(const uint8_t *p) {
+#if !defined(__CUDACC__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint32_t v = 0u;
+    __builtin_memcpy(&v, p, 4u);
+    return v;
+#else
     return ((uint32_t)p[0])        | ((uint32_t)p[1] << 8u) |
            ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+#endif
 }
 
 /* ============================================================================
@@ -324,71 +358,92 @@ PSEAL_HD_HEAVY void pseal_sip_absorb(uint64_t *v0, uint64_t *v1, uint64_t *v2, u
 
 /* Tail-safe constant-time SipARX-64 MAC (used for HWM1 frames and Pass-H tags) */
 PSEAL_HD_HEAVY uint64_t pseal_hwm1_mac64(const uint8_t *buf, size_t nbytes, uint64_t k0, uint64_t k1) {
-    uint64_t v0 = 0x736F6D6570736575ULL ^ k0;
-    uint64_t v1 = 0x646F72616E646F6DULL ^ k1;
-    uint64_t v2 = 0x6C7967656E657261ULL ^ k0;
-    uint64_t v3 = 0x7465646279746573ULL ^ k1;
+    pseal_sip_imp9 sw;
+    sw.v0[0] = 0x736F6D6570736575ULL ^ k0;
+    sw.v1[0] = 0x646F72616E646F6DULL ^ k1;
+    sw.v2[0] = 0x6C7967656E657261ULL ^ k0;
+    sw.v3[0] = 0x7465646279746573ULL ^ k1;
     size_t off = 0u;
     for (; off + 8u <= nbytes; off += 8u) {
         uint64_t m = pseal_load_le64(buf + off);
-        pseal_sip_absorb(&v0, &v1, &v2, &v3, m);
+#if defined(__wasm__)
+        sw.v3[0] ^= m;
+        pseal_sipround_law(&sw);
+        pseal_sipround_law(&sw);
+        sw.v0[0] ^= m;
+#else
+        pseal_sip_absorb_word(&sw, (int64_t)m);
+#endif
     }
     if (off < nbytes) {
         uint64_t tail = ((uint64_t)nbytes & 0xFFULL) << 56u;
         for (size_t b = 0u; off + b < nbytes; ++b) {
             tail |= ((uint64_t)buf[off + b]) << (b * 8u);
         }
-        pseal_sip_absorb(&v0, &v1, &v2, &v3, tail);
+#if defined(__wasm__)
+        sw.v3[0] ^= tail;
+        pseal_sipround_law(&sw);
+        pseal_sipround_law(&sw);
+        sw.v0[0] ^= tail;
+#else
+        pseal_sip_absorb_word(&sw, (int64_t)tail);
+#endif
     }
-    v2 ^= 0xFFULL ^ (uint64_t)nbytes;
+    sw.v2[0] ^= 0xFFULL ^ (uint64_t)nbytes;
     for (uint32_t r = 0u; r < 4u; ++r) {
-        pseal_sipround(&v0, &v1, &v2, &v3);
+        pseal_sipround_law(&sw);
     }
-    return (v0 ^ v1) ^ (v2 ^ v3);
+    return (sw.v0[0] ^ sw.v1[0]) ^ (sw.v2[0] ^ sw.v3[0]);
 }
 
 /*
  * Constant-time IMP-9 256-bit block tagger over an exact 64-byte block (or partial tail <= 64 B).
- * Word-level constant-time SWAR masking: 8 x 64-bit loads with branchless byte-lane masks
+ * Single-world register-resident SipARX + word-level constant-time SWAR masking
  * (strictly --strict-ct clean, zero secret-dependent branches, exact parity for all blk_len in 0..64).
  */
 PSEAL_HD_HEAVY PsealSeal256 pseal_imp9_tag_block64(const uint8_t *blk, uint32_t blk_len,
                                                    uint64_t block_idx,
                                                    uint64_t k0, uint64_t k1,
                                                    uint64_t k2, uint64_t k3) {
-    uint64_t v0 = 0x736F6D6570736575ULL ^ k0 ^ block_idx;
-    uint64_t v1 = 0x646F72616E646F6DULL ^ k1 ^ pseal_rotl64(block_idx, 17u);
-    uint64_t v2 = 0x6C7967656E657261ULL ^ k2 ^ ((uint64_t)blk_len << 32u);
-    uint64_t v3 = 0x7465646279746573ULL ^ k3 ^ (block_idx * 0x9E3779B97F4A7C15ULL);
+    pseal_sip_imp9 sw;
+    sw.v0[0] = 0x736F6D6570736575ULL ^ k0 ^ block_idx;
+    sw.v1[0] = 0x646F72616E646F6DULL ^ k1 ^ pseal_rotl64(block_idx, 17u);
+    sw.v2[0] = 0x6C7967656E657261ULL ^ k2 ^ ((uint64_t)blk_len << 32u);
+    sw.v3[0] = 0x7465646279746573ULL ^ k3 ^ (block_idx * 0x9E3779B97F4A7C15ULL);
 
-    uint32_t full_blk_m32 = pseal_ct_mask_eq_u32(blk_len, 64u);
-    uint64_t full_blk_m64 = (uint64_t)full_blk_m32 | ((uint64_t)full_blk_m32 << 32u);
+    PSEAL_UNROLL
     for (uint32_t w = 0u; w < 8u; ++w) {
         uint32_t base = w << 3u;
-        uint32_t full_m32 = pseal_ct_mask_le_u32(base + 8u, blk_len);
-        uint32_t any_m32  = pseal_ct_mask_lt_u32(base, blk_len);
+        uint64_t full_m64 = (uint64_t)(int64_t)(int32_t)pseal_ct_mask_le_u32(base + 8u, blk_len);
+        uint64_t any_m64  = (uint64_t)(int64_t)(int32_t)pseal_ct_mask_lt_u32(base, blk_len);
         uint32_t rem      = (blk_len - base) & 7u;
         uint64_t part_m64 = (1ULL << (rem << 3u)) - 1ULL;
-        uint64_t full_m64 = (uint64_t)full_m32 | ((uint64_t)full_m32 << 32u);
-        uint64_t any_m64  = (uint64_t)any_m32  | ((uint64_t)any_m32  << 32u);
-        uint64_t wmask    = full_blk_m64 | full_m64 | (any_m64 & part_m64);
+        uint64_t wmask    = full_m64 | (any_m64 & part_m64);
         uint64_t lane     = pseal_load_le64(blk + base) & wmask;
-        pseal_sip_absorb(&v0, &v1, &v2, &v3, lane);
+#if defined(__wasm__)
+        sw.v3[0] ^= lane;
+        pseal_sipround_law(&sw);
+        pseal_sipround_law(&sw);
+        sw.v0[0] ^= lane;
+#else
+        pseal_sip_absorb_word(&sw, (int64_t)lane);
+#endif
     }
 
-    v2 ^= 0xEEULL ^ ((uint64_t)blk_len * 0x517CC1B727220A95ULL);
+    sw.v2[0] ^= 0xEEULL ^ ((uint64_t)blk_len * 0x517CC1B727220A95ULL);
+    PSEAL_UNROLL
     for (uint32_t r = 0u; r < 4u; ++r) {
-        pseal_sipround(&v0, &v1, &v2, &v3);
+        pseal_sipround_law(&sw);
     }
     PsealSeal256 out;
-    out.lane[0] = v0 ^ v2;
-    out.lane[1] = v1 ^ v3;
-    v1 ^= 0xDDULL;
-    v3 ^= 0xBBULL;
-    pseal_sipround(&v0, &v1, &v2, &v3);
-    pseal_sipround(&v0, &v1, &v2, &v3);
-    out.lane[2] = v0 ^ v1;
-    out.lane[3] = v2 ^ v3;
+    out.lane[0] = sw.v0[0] ^ sw.v2[0];
+    out.lane[1] = sw.v1[0] ^ sw.v3[0];
+    sw.v1[0] ^= 0xDDULL;
+    sw.v3[0] ^= 0xBBULL;
+    pseal_sipround_law(&sw);
+    pseal_sipround_law(&sw);
+    out.lane[2] = sw.v0[0] ^ sw.v1[0];
+    out.lane[3] = sw.v2[0] ^ sw.v3[0];
     return out;
 }
 
@@ -541,10 +596,17 @@ PSEAL_HD uint32_t pseal_passh_verify(const PsealParticle16 *p, uint64_t k0, uint
  * Zero-LUT Constant-Time GF(2^8) (x^8 + x^4 + x^3 + x + 1) & RS[16,12,5]
  * ============================================================================ */
 
+PSEAL_HD uint8_t pseal_gf256_xtime(uint8_t a) {
+    uint32_t aa = (uint32_t)a;
+    uint32_t hi_m = 0u - ((aa >> 7u) & 1u);
+    return (uint8_t)(((aa << 1u) ^ (0x1Bu & hi_m)) & 0xFFu);
+}
+
 PSEAL_HD_HEAVY uint8_t pseal_gf256_mul(uint8_t a, uint8_t b) {
     uint32_t acc = 0u;
     uint32_t aa = (uint32_t)a;
     uint32_t bb = (uint32_t)b;
+    PSEAL_UNROLL
     for (uint32_t bit = 0u; bit < 8u; ++bit) {
         uint32_t add_m = 0u - (bb & 1u);
         acc ^= (aa & add_m);
@@ -567,6 +629,19 @@ PSEAL_HD_HEAVY uint8_t pseal_gf256_inv(uint8_t a) {
     uint8_t a120 = pseal_gf256_mul(a60, a60);
     uint8_t a240 = pseal_gf256_mul(a120, a120);
     return pseal_gf256_mul(a240, a14);
+}
+
+/* Constant-time 4-bit exponentiation in GF(2^8) for exponents in [0, 15] */
+PSEAL_HD_HEAVY uint8_t pseal_gf256_pow4(uint8_t base, uint32_t exp4) {
+    uint8_t res = 1u;
+    uint8_t cur = base;
+    for (uint32_t bit = 0u; bit < 4u; ++bit) {
+        uint32_t take_m = 0u - ((exp4 >> bit) & 1u);
+        uint8_t prod = pseal_gf256_mul(res, cur);
+        res = (uint8_t)pseal_ct_select_u32(take_m, (uint32_t)prod, (uint32_t)res);
+        cur = pseal_gf256_mul(cur, cur);
+    }
+    return res;
 }
 
 /* Constant-time exponentiation in GF(2^8) for exponents in [0, 255] */
@@ -598,18 +673,24 @@ PSEAL_HD_HEAVY void pseal_rs16_encode(const uint8_t data12[12], uint8_t out16[16
     out16[15] = (uint8_t)(w.rs_r0[0] & 0xFFu);
 }
 
+/* Single-pass zero-LUT constant-time xtime-Horner RS[16,12,5] syndromes (roots 1, 3, 5, 0x0F) */
 PSEAL_HD_HEAVY void pseal_rs16_syndromes(const uint8_t cw[16], uint8_t syn[4]) {
-    uint8_t root = 1u; /* 3^0, 3^1, 3^2, 3^3 */
+    uint8_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
     PSEAL_UNROLL
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        uint8_t acc = 0u;
-        PSEAL_UNROLL
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            acc = (uint8_t)(pseal_gf256_mul(acc, root) ^ cw[i]);
-        }
-        syn[r] = acc;
-        root = pseal_gf256_mul(root, 0x03u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        uint8_t b = cw[i];
+        s0 ^= b;
+        s1 = (uint8_t)((pseal_gf256_xtime(s1) ^ s1) ^ b);
+        s2 = (uint8_t)((pseal_gf256_xtime(pseal_gf256_xtime(s2)) ^ s2) ^ b);
+        uint8_t t2 = pseal_gf256_xtime(s3);
+        uint8_t t4 = pseal_gf256_xtime(t2);
+        uint8_t t8 = pseal_gf256_xtime(t4);
+        s3 = (uint8_t)((s3 ^ t2 ^ t4 ^ t8) ^ b);
     }
+    syn[0] = s0;
+    syn[1] = s1;
+    syn[2] = s2;
+    syn[3] = s3;
 }
 
 /* Constant-time RS[16,12,5] 1..4 erasure healer via fixed 4x4 Vandermonde Gauss-Jordan */
@@ -636,22 +717,27 @@ PSEAL_HD_HEAVY uint32_t pseal_rs16_heal_erasures(uint8_t cw[16], uint16_t erasur
     uint8_t syn[4];
     pseal_rs16_syndromes(work, syn);
 
-    /* Build 4x5 augmented Vandermonde system padded with identity for inactive rows */
+    /* Build 4x5 augmented Vandermonde system via 4x pow4 + squaring (8x fewer GF muls) */
     uint8_t M[4][5];
+    uint32_t r0_act = pseal_ct_mask_lt_u32(0u, e);
+    uint32_t r1_act = pseal_ct_mask_lt_u32(1u, e);
+    uint32_t r2_act = pseal_ct_mask_lt_u32(2u, e);
+    uint32_t r3_act = pseal_ct_mask_lt_u32(3u, e);
     PSEAL_UNROLL
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        uint32_t r_act = pseal_ct_mask_lt_u32(r, e);
-        uint8_t root_r = pseal_gf256_pow(0x03u, r);
-        PSEAL_UNROLL
-        for (uint32_t c = 0u; c < 4u; ++c) {
-            uint32_t c_act = pseal_ct_mask_lt_u32(c, e);
-            uint8_t v = pseal_gf256_pow(root_r, 15u - pos[c]);
-            uint32_t diag = pseal_ct_mask_eq_u32(r, c);
-            uint32_t id_val = diag & 1u;
-            M[r][c] = (uint8_t)pseal_ct_select_u32(r_act & c_act, (uint32_t)v, id_val);
-        }
-        M[r][4] = (uint8_t)(syn[r] & (uint8_t)r_act);
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        uint32_t c_act = pseal_ct_mask_lt_u32(c, e);
+        uint8_t x1 = pseal_gf256_pow4(0x03u, 15u - pos[c]);
+        uint8_t x2 = pseal_gf256_mul(x1, x1);
+        uint8_t x3 = pseal_gf256_mul(x2, x1);
+        M[0][c] = (uint8_t)pseal_ct_select_u32(r0_act & c_act, 1u,           pseal_ct_mask_eq_u32(0u, c) & 1u);
+        M[1][c] = (uint8_t)pseal_ct_select_u32(r1_act & c_act, (uint32_t)x1, pseal_ct_mask_eq_u32(1u, c) & 1u);
+        M[2][c] = (uint8_t)pseal_ct_select_u32(r2_act & c_act, (uint32_t)x2, pseal_ct_mask_eq_u32(2u, c) & 1u);
+        M[3][c] = (uint8_t)pseal_ct_select_u32(r3_act & c_act, (uint32_t)x3, pseal_ct_mask_eq_u32(3u, c) & 1u);
     }
+    M[0][4] = (uint8_t)(syn[0] & (uint8_t)r0_act);
+    M[1][4] = (uint8_t)(syn[1] & (uint8_t)r1_act);
+    M[2][4] = (uint8_t)(syn[2] & (uint8_t)r2_act);
+    M[3][4] = (uint8_t)(syn[3] & (uint8_t)r3_act);
 
     /* Fixed 4x4 Gauss-Jordan elimination (no pivoting needed for Vandermonde!) */
     uint32_t piv_ok = 1u;
@@ -661,7 +747,7 @@ PSEAL_HD_HEAVY uint32_t pseal_rs16_heal_erasures(uint8_t cw[16], uint16_t erasur
         piv_ok &= pseal_ct_is_nz_u32((uint32_t)piv);
         uint8_t ipiv = pseal_gf256_inv(piv);
         PSEAL_UNROLL
-        for (uint32_t j = 0u; j < 5u; ++j) {
+        for (uint32_t j = col; j < 5u; ++j) {
             M[col][j] = pseal_gf256_mul(M[col][j], ipiv);
         }
         PSEAL_UNROLL
@@ -669,7 +755,7 @@ PSEAL_HD_HEAVY uint32_t pseal_rs16_heal_erasures(uint8_t cw[16], uint16_t erasur
             uint32_t diff_row_m = ~pseal_ct_mask_eq_u32(row, col);
             uint8_t f = (uint8_t)(M[row][col] & (uint8_t)diff_row_m);
             PSEAL_UNROLL
-            for (uint32_t j = 0u; j < 5u; ++j) {
+            for (uint32_t j = col; j < 5u; ++j) {
                 M[row][j] ^= pseal_gf256_mul(f, M[col][j]);
             }
         }
@@ -709,33 +795,30 @@ PSEAL_HD_HEAVY uint32_t pseal_rs16_heal_errors(uint8_t cw[16], uint32_t *out_cor
     uint32_t any_syn = pseal_ct_is_nz_u32((uint32_t)s0 | (uint32_t)s1 | (uint32_t)s2 | (uint32_t)s3);
     uint32_t clean_m = 0u - (1u ^ any_syn);
 
-    /* Branch 1: 1-byte error candidate (det == 0, s0 != 0) */
+    /* Branch 1 & 2 algebraic setup (closed-form PGZ) */
     uint8_t det = (uint8_t)(pseal_gf256_mul(s0, s2) ^ pseal_gf256_mul(s1, s1));
     uint32_t det_zero_m = pseal_ct_mask_zero_u32((uint32_t)det);
     uint8_t x_one = pseal_gf256_mul(s1, pseal_gf256_inv(s0));
     uint32_t one_ok = pseal_ct_is_nz_u32((uint32_t)s0) &
                       pseal_ct_is_zero_u32((uint32_t)(pseal_gf256_mul(s1, x_one) ^ s2)) &
                       pseal_ct_is_zero_u32((uint32_t)(pseal_gf256_mul(s2, x_one) ^ s3));
-    uint32_t pos_one = 0u;
-    uint32_t found_one = 0u;
-    for (uint32_t i = 0u; i < 16u; ++i) {
-        uint8_t xi = pseal_gf256_pow(0x03u, 15u - i);
-        uint32_t m = pseal_ct_mask_eq_u32((uint32_t)xi, (uint32_t)x_one);
-        pos_one = pseal_ct_select_u32(m, i, pos_one);
-        found_one |= (m & 1u);
-    }
-    uint32_t use_one_m = (0u - any_syn) & det_zero_m & (0u - (one_ok & found_one));
 
-    /* Branch 2: 2-byte error candidate (det != 0, closed-form PGZ + Chien search) */
     uint8_t idet = pseal_gf256_inv(det);
     uint8_t sig2 = pseal_gf256_mul((uint8_t)(pseal_gf256_mul(s2, s2) ^ pseal_gf256_mul(s1, s3)), idet);
     uint8_t sig1 = pseal_gf256_mul((uint8_t)(pseal_gf256_mul(s0, s3) ^ pseal_gf256_mul(s1, s2)), idet);
-    uint32_t p1 = 0u, p2 = 0u;
+
+    /* Fused single-pass xtime-stepping Chien search for both 1-error & 2-error roots (0 pow calls!) */
+    uint32_t pos_one = 0u, found_one = 0u;
+    uint32_t p1 = 0u, p2 = 0u, root_cnt = 0u;
     uint8_t X1 = 1u, X2 = 2u;
-    uint32_t root_cnt = 0u;
-    for (uint32_t i = 0u; i < 16u; ++i) {
-        uint8_t xi = pseal_gf256_pow(0x03u, 15u - i);
-        uint8_t val = (uint8_t)(pseal_gf256_mul(xi, xi) ^ pseal_gf256_mul(sig1, xi) ^ sig2);
+    uint8_t xi = 1u; /* 3^0 at i = 15, stepping *3 -> 3^(15-i) */
+    for (uint32_t step = 0u; step < 16u; ++step) {
+        uint32_t i = 15u - step;
+        uint32_t m1 = pseal_ct_mask_eq_u32((uint32_t)xi, (uint32_t)x_one);
+        pos_one = pseal_ct_select_u32(m1, i, pos_one);
+        found_one |= (m1 & 1u);
+
+        uint8_t val = (uint8_t)(pseal_gf256_mul(xi, (uint8_t)(xi ^ sig1)) ^ sig2);
         uint32_t is_r = pseal_ct_is_zero_u32((uint32_t)val);
         uint32_t m_r1 = (0u - is_r) & pseal_ct_mask_eq_u32(root_cnt, 0u);
         uint32_t m_r2 = (0u - is_r) & pseal_ct_mask_eq_u32(root_cnt, 1u);
@@ -744,7 +827,10 @@ PSEAL_HD_HEAVY uint32_t pseal_rs16_heal_errors(uint8_t cw[16], uint32_t *out_cor
         p2 = pseal_ct_select_u32(m_r2, i, p2);
         X2 = (uint8_t)pseal_ct_select_u32(m_r2, (uint32_t)xi, (uint32_t)X2);
         root_cnt += is_r;
+
+        xi = (uint8_t)(pseal_gf256_xtime(xi) ^ xi);
     }
+    uint32_t use_one_m = (0u - any_syn) & det_zero_m & (0u - (one_ok & found_one));
     uint8_t y2 = pseal_gf256_mul((uint8_t)(s1 ^ pseal_gf256_mul(s0, X1)), pseal_gf256_inv((uint8_t)(X2 ^ X1)));
     uint8_t y1 = (uint8_t)(s0 ^ y2);
     uint32_t use_two_m = (0u - any_syn) & (~det_zero_m) & pseal_ct_mask_eq_u32(root_cnt, 2u);
@@ -825,6 +911,7 @@ PSEAL_HD uint32_t pseal_golay24_encode(uint32_t data12) {
 /*
  * Strictly constant-time Kasami/IMLD decoder for Extended Binary Golay [24, 12, 8].
  * Heals 100% of 0..3-bit errors (2325/2325) and rejects 100% of 4-bit errors (10626/10626).
+ * Uses running 1-bit cyclic shift for B/B^T rows (zero variable shifts, zero LUTs).
  * Returns 1 if valid/healed, 0 if unrecoverable (quarantine).
  */
 PSEAL_HD_HEAVY uint32_t pseal_golay24_decode(uint32_t cw24, uint32_t *out_cw24, uint32_t *out_err_weight) {
@@ -838,38 +925,58 @@ PSEAL_HD_HEAVY uint32_t pseal_golay24_decode(uint32_t cw24, uint32_t *out_cw24, 
     uint32_t err_lo = 0u;
 
     /* Case 1: wt(s) <= 3 -> e = (0, s) */
-    uint32_t w_s = pseal_ct_popcnt32(s);
-    uint32_t m1 = pseal_ct_mask_le_u32(w_s, 3u);
+    uint32_t w_s = pseal_ct_popcnt12(s);
+    uint32_t m1 = 0u - ((w_s - 4u) >> 31u);
     err_hi = pseal_ct_select_u32(m1, 0u, err_hi);
     err_lo = pseal_ct_select_u32(m1, s, err_lo);
     found |= (m1 & 1u);
 
-    /* Case 2: wt(s ^ B[i]) <= 2 -> e = (1 << i, s ^ B[i]) */
+    /* Case 2: wt(s ^ B[i]) <= 2 -> e = (1 << i, s ^ B[i]), running 1-bit cyclic shift for i=0..10 */
+    uint32_t cyc_b = PSEAL_GOLAY_BASE_B11;
     PSEAL_UNROLL
-    for (uint32_t i = 0u; i < 12u; ++i) {
-        uint32_t t = s ^ pseal_golay_row_b(i);
-        uint32_t wt = pseal_ct_popcnt32(t);
-        uint32_t m2 = pseal_ct_mask_le_u32(wt, 2u) & pseal_ct_mask_zero_u32(found);
+    for (uint32_t i = 0u; i < 11u; ++i) {
+        uint32_t t = s ^ (cyc_b | 0x800u);
+        uint32_t wt = pseal_ct_popcnt12(t);
+        uint32_t m2 = (0u - ((wt - 3u) >> 31u)) & (found - 1u);
         err_hi = pseal_ct_select_u32(m2, (1u << i), err_hi);
+        err_lo = pseal_ct_select_u32(m2, t, err_lo);
+        found |= (m2 & 1u);
+        cyc_b = ((cyc_b << 1u) | (cyc_b >> 10u)) & 0x7FFu;
+    }
+    {
+        uint32_t t = s ^ 0x7FFu;
+        uint32_t wt = pseal_ct_popcnt12(t);
+        uint32_t m2 = (0u - ((wt - 3u) >> 31u)) & (found - 1u);
+        err_hi = pseal_ct_select_u32(m2, (1u << 11u), err_hi);
         err_lo = pseal_ct_select_u32(m2, t, err_lo);
         found |= (m2 & 1u);
     }
 
     /* Case 3: wt(s2) <= 3 -> e = (s2, 0) */
-    uint32_t w_s2 = pseal_ct_popcnt32(s2);
-    uint32_t m3 = pseal_ct_mask_le_u32(w_s2, 3u) & pseal_ct_mask_zero_u32(found);
+    uint32_t w_s2 = pseal_ct_popcnt12(s2);
+    uint32_t m3 = (0u - ((w_s2 - 4u) >> 31u)) & (found - 1u);
     err_hi = pseal_ct_select_u32(m3, s2, err_hi);
     err_lo = pseal_ct_select_u32(m3, 0u, err_lo);
     found |= (m3 & 1u);
 
-    /* Case 4: wt(s2 ^ BT[i]) <= 2 -> e = (s2 ^ BT[i], 1 << i) */
+    /* Case 4: wt(s2 ^ BT[i]) <= 2 -> e = (s2 ^ BT[i], 1 << i), running 1-bit cyclic shift for i=0..10 */
+    uint32_t cyc_bt = PSEAL_GOLAY_BASE_BT11;
     PSEAL_UNROLL
-    for (uint32_t i = 0u; i < 12u; ++i) {
-        uint32_t t = s2 ^ pseal_golay_row_bt(i);
-        uint32_t wt = pseal_ct_popcnt32(t);
-        uint32_t m4 = pseal_ct_mask_le_u32(wt, 2u) & pseal_ct_mask_zero_u32(found);
+    for (uint32_t i = 0u; i < 11u; ++i) {
+        uint32_t t = s2 ^ (cyc_bt | 0x800u);
+        uint32_t wt = pseal_ct_popcnt12(t);
+        uint32_t m4 = (0u - ((wt - 3u) >> 31u)) & (found - 1u);
         err_hi = pseal_ct_select_u32(m4, t, err_hi);
         err_lo = pseal_ct_select_u32(m4, (1u << i), err_lo);
+        found |= (m4 & 1u);
+        cyc_bt = ((cyc_bt << 1u) | (cyc_bt >> 10u)) & 0x7FFu;
+    }
+    {
+        uint32_t t = s2 ^ 0x7FFu;
+        uint32_t wt = pseal_ct_popcnt12(t);
+        uint32_t m4 = (0u - ((wt - 3u) >> 31u)) & (found - 1u);
+        err_hi = pseal_ct_select_u32(m4, t, err_hi);
+        err_lo = pseal_ct_select_u32(m4, (1u << 11u), err_lo);
         found |= (m4 & 1u);
     }
 
@@ -879,7 +986,7 @@ PSEAL_HD_HEAVY uint32_t pseal_golay24_decode(uint32_t cw24, uint32_t *out_cw24, 
     hw.g_lo[0] = lo;
     pseal_golay_apply_heal(&hw, (int64_t)(err_hi & f_m), (int64_t)(err_lo & f_m));
     uint32_t healed_cw = ((hw.g_hi[0] & 0xFFFu) << 12u) | (hw.g_lo[0] & 0xFFFu);
-    uint32_t wt_err = pseal_ct_popcnt32(err_hi & f_m) + pseal_ct_popcnt32(err_lo & f_m);
+    uint32_t wt_err = pseal_ct_popcnt12(err_hi & f_m) + pseal_ct_popcnt12(err_lo & f_m);
 
     if (out_cw24) *out_cw24 = pseal_ct_select_u32(f_m, healed_cw, cw24 & 0xFFFFFFu);
     if (out_err_weight) *out_err_weight = pseal_ct_select_u32(f_m, wt_err, 4u);

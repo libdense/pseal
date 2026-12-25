@@ -110,29 +110,38 @@ __device__ __forceinline__ uint32_t pseal_gpu_rs16_heal_erasures_smem(
         cur_slot += is_er;
     }
 
-    uint8_t root = 1u;
+    uint8_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
     #pragma unroll 1
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        uint8_t acc = 0u;
-        #pragma unroll 1
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            acc = (uint8_t)(pseal_gf256_mul(acc, root) ^ work[i]);
-        }
-        syn[r] = acc;
-        root = pseal_gf256_mul(root, 0x03u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        uint8_t b = work[i];
+        s0 ^= b;
+        s1 = (uint8_t)((pseal_gf256_xtime(s1) ^ s1) ^ b);
+        s2 = (uint8_t)((pseal_gf256_xtime(pseal_gf256_xtime(s2)) ^ s2) ^ b);
+        uint8_t t2 = pseal_gf256_xtime(s3);
+        uint8_t t4 = pseal_gf256_xtime(t2);
+        uint8_t t8 = pseal_gf256_xtime(t4);
+        s3 = (uint8_t)((s3 ^ t2 ^ t4 ^ t8) ^ b);
     }
+    syn[0] = s0; syn[1] = s1; syn[2] = s2; syn[3] = s3;
 
+    #pragma unroll 1
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        uint32_t c_act = pseal_ct_mask_lt_u32(c, e);
+        uint8_t x1 = pseal_gf256_pow4(0x03u, 15u - (uint32_t)pos[c]);
+        uint8_t x2 = pseal_gf256_mul(x1, x1);
+        uint8_t x3 = pseal_gf256_mul(x2, x1);
+        uint32_t m0 = pseal_ct_mask_lt_u32(0u, e) & c_act;
+        uint32_t m1 = pseal_ct_mask_lt_u32(1u, e) & c_act;
+        uint32_t m2 = pseal_ct_mask_lt_u32(2u, e) & c_act;
+        uint32_t m3 = pseal_ct_mask_lt_u32(3u, e) & c_act;
+        M20[0u * 5u + c] = (uint8_t)pseal_ct_select_u32(m0, 1u,           pseal_ct_mask_eq_u32(0u, c) & 1u);
+        M20[1u * 5u + c] = (uint8_t)pseal_ct_select_u32(m1, (uint32_t)x1, pseal_ct_mask_eq_u32(1u, c) & 1u);
+        M20[2u * 5u + c] = (uint8_t)pseal_ct_select_u32(m2, (uint32_t)x2, pseal_ct_mask_eq_u32(2u, c) & 1u);
+        M20[3u * 5u + c] = (uint8_t)pseal_ct_select_u32(m3, (uint32_t)x3, pseal_ct_mask_eq_u32(3u, c) & 1u);
+    }
     #pragma unroll 1
     for (uint32_t r = 0u; r < 4u; ++r) {
         uint32_t r_act = pseal_ct_mask_lt_u32(r, e);
-        uint8_t root_r = pseal_gf256_pow(0x03u, r);
-        #pragma unroll 1
-        for (uint32_t c = 0u; c < 4u; ++c) {
-            uint32_t c_act = pseal_ct_mask_lt_u32(c, e);
-            uint8_t v = pseal_gf256_pow(root_r, 15u - (uint32_t)pos[c]);
-            uint32_t diag = pseal_ct_mask_eq_u32(r, c) & 1u;
-            M20[r * 5u + c] = (uint8_t)pseal_ct_select_u32(r_act & c_act, (uint32_t)v, diag);
-        }
         M20[r * 5u + 4u] = (uint8_t)(syn[r] & (uint8_t)r_act);
     }
 
@@ -143,7 +152,7 @@ __device__ __forceinline__ uint32_t pseal_gpu_rs16_heal_erasures_smem(
         piv_ok &= pseal_ct_is_nz_u32((uint32_t)piv);
         uint8_t ipiv = pseal_gf256_inv(piv);
         #pragma unroll 1
-        for (uint32_t j = 0u; j < 5u; ++j) {
+        for (uint32_t j = col; j < 5u; ++j) {
             M20[col * 5u + j] = pseal_gf256_mul(M20[col * 5u + j], ipiv);
         }
         #pragma unroll 1
@@ -151,7 +160,7 @@ __device__ __forceinline__ uint32_t pseal_gpu_rs16_heal_erasures_smem(
             uint32_t diff_row_m = ~pseal_ct_mask_eq_u32(row, col);
             uint8_t f = (uint8_t)(M20[row * 5u + col] & (uint8_t)diff_row_m);
             #pragma unroll 1
-            for (uint32_t j = 0u; j < 5u; ++j) {
+            for (uint32_t j = col; j < 5u; ++j) {
                 M20[row * 5u + j] ^= pseal_gf256_mul(f, M20[col * 5u + j]);
             }
         }
@@ -169,18 +178,19 @@ __device__ __forceinline__ uint32_t pseal_gpu_rs16_heal_erasures_smem(
         work[i] ^= corr;
     }
 
-    uint32_t syn_or = 0u;
-    root = 1u;
+    s0 = 0u; s1 = 0u; s2 = 0u; s3 = 0u;
     #pragma unroll 1
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        uint8_t acc = 0u;
-        #pragma unroll 1
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            acc = (uint8_t)(pseal_gf256_mul(acc, root) ^ work[i]);
-        }
-        syn_or |= (uint32_t)acc;
-        root = pseal_gf256_mul(root, 0x03u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        uint8_t b = work[i];
+        s0 ^= b;
+        s1 = (uint8_t)((pseal_gf256_xtime(s1) ^ s1) ^ b);
+        s2 = (uint8_t)((pseal_gf256_xtime(pseal_gf256_xtime(s2)) ^ s2) ^ b);
+        uint8_t t2 = pseal_gf256_xtime(s3);
+        uint8_t t4 = pseal_gf256_xtime(t2);
+        uint8_t t8 = pseal_gf256_xtime(t4);
+        s3 = (uint8_t)((s3 ^ t2 ^ t4 ^ t8) ^ b);
     }
+    uint32_t syn_or = (uint32_t)s0 | (uint32_t)s1 | (uint32_t)s2 | (uint32_t)s3;
     uint32_t success = ok_e & piv_ok & pseal_ct_is_zero_u32(syn_or);
     uint32_t succ_m = 0u - success;
     #pragma unroll 1

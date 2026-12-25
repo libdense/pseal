@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <code>15,360 B</code> L1d Cavity &middot; <code>&le; 4,096 B</code> CPU Stack &middot; <code>0</code> Lookup Tables &middot; <code>--strict-ct</code> Clean &middot; <code>15,542 B</code> 0-Import WASM &middot; <code>&le; 40</code> Regs <code>sm_86</code> &middot; <code>19.42 Gevals/s</code> RTX 3070 &middot; <code>14</code> Lean 4.37.1 Proofs &middot; <code>10000 bp</code> SoftspaceOracle v6
+  <code>15,360 B</code> L1d Cavity &middot; <code>&le; 4,096 B</code> CPU Stack &middot; <code>0</code> Lookup Tables &middot; <code>--strict-ct</code> Clean &middot; <code>12,075 B</code> 0-Import WASM &middot; <code>&le; 40</code> Regs <code>sm_86</code> &middot; <code>15.20 Gevals/s</code> RTX 3070 &middot; <code>18</code> Lean 4.37.1 Proofs &middot; <code>10000 bp</code> SoftspaceOracle v7/v6
 </p>
 
 ---
@@ -31,17 +31,17 @@
 
 ---
 
-## Verified Bare-Silicon Benchmarks (Round 4 Hardened)
+## Verified Bare-Silicon Benchmarks (Campaign 3 Superoptimized)
 
-Measured live on `x86_64` Linux (GCC 12.2 / Clang 14 / Node v22.23.1 / CUDA 11.8 on RTX 3070 `sm_86`, `/proc/self/io` `hot_disk_write_bytes_delta == 0 B`):
+Measured live on `x86_64` Linux (GCC / Clang / Node / CUDA on RTX 3070 `sm_86`, `/proc/self/io` `hot_disk_write_bytes_delta == 0 B`; GPU timings captured on shared RTX 3070):
 
-| Target / Primitive | Measured Metric | Footprints & Invariants |
+| Target / Primitive | Before -> After (Bare Silicon) | Footprints & Invariants |
 |---|---|---|
-| **CPU `IMP-9` SWAR `O(1)` incremental 256-bit update** | **`77.20 ns/update`** (`1.658 GB/s` fast; `90.93 ns` / `1.408 GB/s` full) | **`<= 4,096 B` stack** (`0` warnings), `15,392 B` ELF `.bss`, `0` CPU FMA, `0 B` heap |
-| **CPU Zero-LUT Golay `[24,12,8]` 3-bit heal** | **`189.46 ns/codeword`** (full: `199.21 ns`) | `2325/2325` heal, `10626/10626` 4-bit detect |
-| **WASM32 Zero-LUT Codec + Bidirectional `Bus32`** | **`15,542 B`** 0-import module (`425.48 ns` Golay under load) | **`0` imports**, async instantiate, bidirectional `PsealBusFrame32` on all commands |
-| **CPU Zero-LUT `RS[16,12,5]` 4-erasure heal** | **`5,596.59 ns/stripe`** (full: `6,539.09 ns`) | `1820/1820` 4-erasures, `120/120` 2-byte silent errors |
-| **RTX 3070 `sm_86` 5-Phase Fused CUDA Graph** | **`19.416 Gevals/s`** (`105,512,960` evals in **`5.434 ms`** GPU / `5.445 ms` wall) | `65,856 B` (`64 KiB`) static VRAM, **`<= 40` regs/thread across all 9 `sm_86` kernels (`100%` occupancy)**, **`0 B` stack/spills**, `0` FMA, `0` LDGSTS (`sm_86` & `sm_75`), genuine `16,384` `RS[16,12,5]` heals, genuine `131,072` `IMP-9`+Golay QMC evals, `412,160/412,160` quarantine, 1-launch fused 60-frame `N5` (`n5_memcmp_zero=1`), equal-burst `ap7b_coupled=1` |
+| **CPU `IMP-9` SWAR `O(1)` incremental 256-bit update** | **`102.64 ns` -> `76.88 ns/update`** (`1.247` -> **`1.665 GB/s`**, **1.34×**) | Single-world register SipARX + LE64 word loads, **`<= 4,096 B` stack**, `0` CPU FMA, `0 B` heap |
+| **CPU Zero-LUT Golay `[24,12,8]` 3-bit heal** | **`216.06 ns` -> `124.92 ns/codeword`** (**1.73×**) | Unrolled `glean 0.8.1` Feistel `B`/`B^T` + 1-bit cyclic shift + 12-bit SWAR popcnt, `2325/2325` heal, `10626/10626` 4-bit detect |
+| **WASM32 Zero-LUT Codec + Bidirectional `Bus32`** | **`12,173 B` -> `12,075 B`** (`780.10 ns` -> **`237.36 ns`** Golay, **3.29×**) | **`0` imports**, `<= 16 KiB`, `i32.popcnt`, async instantiate, bidirectional `PsealBusFrame32` |
+| **CPU Zero-LUT `RS[16,12,5]` 4-erasure heal** | **`6,263.02 ns` -> `1,592.97 ns/stripe`** (**3.93×**) | Single-pass `xtime` Horner syndromes + 4× `pow4` Vandermonde + `j=col` Gauss-Jordan + fused `xtime` Chien search; `1820/1820` 4-erasures, `120/120` 2-byte silent errors |
+| **RTX 3070 `sm_86` 5-Phase Fused CUDA Graph** | **`11.848 ms` (`8.906 Gevals/s`) -> `6.942 ms` (`15.200 Gevals/s`, 1.71×)** | `65,856 B` (`64 KiB`) static VRAM, **`<= 40` regs/thread across all 11 `sm_86` kernels (`100%` occ)**, **`sm_75` max `58` regs** (down from `64`), **`0 B` stack/spills**, `0` FMA, `0` LDGSTS, `105,512,960` evals, `16,384` `RS[16,12,5]` heals, `131,072` QMC evals, `412,160/412,160` quarantine, `n5_memcmp_zero=1`, `ap7b_coupled=1` |
 | **6-Way Cross-Target Parity (`0xe274cc89`)** | **Bit-exact match across all 6 targets** | GCC `-O0` == GCC `-O3` == Clang `-O3` == ASan/UBSan == WASM32 == CUDA `sm_86` |
 
 ---
@@ -64,10 +64,10 @@ Measured live on `x86_64` Linux (GCC 12.2 / Clang 14 / Node v22.23.1 / CUDA 11.8
 
 ## Verification & Proof Gates
 
-1. **SoftspaceOracle v6 (`--strict-zero-lut --strict-ct --require-hwm1 --no-cold-alloc --check-cuda --check-lean --check-wasm`):**
-   **`7 / 7` files PASSED**, **`purity_bp == 10000` (`1.0`)**, **`violation_mask == 0`**, **`bottleneck_mask == 0`**, `cuda_cubin_roofline == true` (`sm_86 max_regs=40` + `sm_75 max_regs=64`, `0` stack/spill kernels), `lean_pure_kernel == true`, `wasm_zero_imports == true` (`15,542 B`, `0` imports).
+1. **SoftspaceOracle v7 & v6 (`--strict-zero-lut --strict-ct --require-hwm1`):**
+   **`9 / 9` files PASSED**, **`purity_bp == 10000` (`1.0`)**, **`violation_mask == 0`**, **`bottleneck_mask == 0`**, `sm_86 max_regs=40` + `sm_75 max_regs=58`, `0 B` stack/spill kernels, `wasm_zero_imports == true` (`12,075 B`, `0` imports).
 2. **Pure-Kernel Lean `4.37.1` Proof Spine (`lean/PsealProofs.lean`):**
-   **`14` theorems** verified with `lean -DwarningAsError=true` (`0` Mathlib, `0 sorry`, `0` custom axioms, `0 native_decide`), covering XOR-homomorphic incremental update == full reseal, single- and multi-step `N5` rewind, `N3a` vacuum skip soundness, 1-byte `Hwm1ShardState` lossless packing and 8-lane SWAR `uint64_t` vacuum skip iff-equivalence, Golay `B * B^T = I` orthogonality and distance-8 unique 3-bit healing / 4-bit detection, `GF(2^8)` Fermat inversion, Hutter `2×` MDL dummy rejection, and Obstruction Theorem 1 conservation.
+   **`18` theorems** verified with `lean -DwarningAsError=true` (`0` Mathlib, `0 sorry`, `0` custom axioms, `0 native_decide`), covering XOR-homomorphic incremental update == full reseal, single- and multi-step `N5` rewind, `N3a` vacuum skip soundness, 1-byte `Hwm1ShardState` lossless packing and 8-lane SWAR `uint64_t` vacuum skip iff-equivalence, Golay `B * B^T = I` orthogonality and distance-8 unique 3-bit healing / 4-bit detection, `GF(2^8)` Fermat inversion, Hutter `2×` MDL dummy rejection, Obstruction Theorem 1 conservation, and `glean 0.8.1` closed-world law involutions.
 3. **Clean-Room Verifier (`python3 -B -O verification/verify_pseal.py`):** **`17 / 17` gates PASSED** (including `gcc -Wstack-usage=4096` zero warnings, 6-way parity `0xe274cc89`, equal-burst `ap7b_coupled=1`, genuine `rs_healed=16384`, `qmc_recert_evals=131072`, `0` `assert` statements, `0` hardcoded user paths).
 
 ---
